@@ -324,6 +324,31 @@ func (r *Registry) Find(match map[string]any) map[string]any {
 // MaxCountStreams is how many streams one POST /v1/conn/counts may ask for.
 const MaxCountStreams = 10000
 
+// idKey is a stream id as POST /v1/conn/counts names it. A JSON number is a
+// float64, and fmt.Sprint prints one of 1000000 or more in scientific form,
+// so stream 1009006 was sought as "1.009006e+06" and counted as unwatched.
+func idKey(v any) string {
+	switch n := v.(type) {
+	case float64:
+		if n >= 0 && n == float64(int64(n)) {
+			return strconv.FormatInt(int64(n), 10)
+		}
+	case int:
+		if n >= 0 {
+			return strconv.Itoa(n)
+		}
+	case int64:
+		if n >= 0 {
+			return strconv.FormatInt(n, 10)
+		}
+	case json.Number:
+		if i, err := n.Int64(); err == nil && i >= 0 {
+			return strconv.FormatInt(i, 10)
+		}
+	}
+	return fmt.Sprint(v)
+}
+
 // Counts returns how many open viewers (hls_end 0, as Find matches them)
 // each stream asked for has, 0 for one it holds none of.
 func (r *Registry) Counts(streamIDs []string) map[string]int {
@@ -337,8 +362,9 @@ func (r *Registry) Counts(streamIDs []string) map[string]int {
 		if fmt.Sprint(c["hls_end"]) != "0" {
 			continue
 		}
-		if n, ok := out[fmt.Sprint(c["stream_id"])]; ok {
-			out[fmt.Sprint(c["stream_id"])] = n + 1
+		key := idKey(c["stream_id"])
+		if n, ok := out[key]; ok {
+			out[key] = n + 1
 		}
 	}
 	return out
