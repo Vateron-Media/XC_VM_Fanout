@@ -6,8 +6,7 @@ name: ci
 # tag published binaries from code nothing had ever compiled, and a formatting
 # slip or a broken test was found by the release rather than by the commit.
 #
-# Go 1.21 matches release.yml and the `go` directive in go.mod: a build that
-# passes here on a newer toolchain and fails there would defeat the point.
+# CI and release use the toolchain required by go.mod.
 on:
   push:
     branches: ['**']
@@ -23,7 +22,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
+          go-version-file: go.mod
+
+      - name: Install FFmpeg for playback checks
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
 
       # GOWORK=off everywhere, for the same reason release.sh sets it: a go.work
       # in a parent directory (a developer's larger workspace) otherwise drags in
@@ -48,7 +50,7 @@ jobs:
       # The race detector is where the concurrency this daemon is built on gets
       # checked: one ring, one producer, and a reader per viewer. -p 1 keeps the
       # packages from competing for CPU, which is what makes the process and
-      # timing tests (internal/puller especially) flaky on a two-core runner.
+      # timing tests (internal/fanout/puller especially) flaky on a two-core runner.
       - name: test -race
         run: GOWORK=off go test -count=1 -race -p 1 ./...
 
@@ -110,7 +112,7 @@ jobs:
           path: .panel
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
+          go-version-file: go.mod
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.1'
@@ -119,4 +121,4 @@ jobs:
       - name: Install redis-server
         run: sudo apt-get update -q && sudo apt-get install -y -q redis-server
       - name: test against the panel
-        run: go test -count=1 ./internal/clusteragent/
+        run: go test -count=1 ./internal/agent/runtime/
