@@ -178,6 +178,10 @@ func TestRegistryCountsEachStreamsOpenViewers(t *testing.T) {
 		"a3": `{"stream_id":100,"hls_end":1}`, // an HLS viewer that ended
 		"b1": `{"stream_id":"200","hls_end":0}`,
 		"c1": `{"stream_id":300,"hls_end":0}`, // not asked for
+		"d1": `{"stream_id":999999,"hls_end":0}`,
+		"e1": `{"stream_id":1000000,"hls_end":0}`,
+		"f1": `{"stream_id":1009006,"hls_end":0}`,
+		"f2": `{"stream_id":1009006,"hls_end":1}`, // ended, not an open viewer
 	} {
 		rw := httptest.NewRecorder()
 		h.ServeHTTP(rw, httptest.NewRequest("PUT", "/v1/conn/"+uuid, bytes.NewBufferString(doc)))
@@ -185,8 +189,8 @@ func TestRegistryCountsEachStreamsOpenViewers(t *testing.T) {
 			t.Fatalf("put %s: %d", uuid, rw.Code)
 		}
 	}
-	code, out := do(`{"stream_ids":[100,200,400]}`)
-	if want := map[string]any{"100": float64(2), "200": float64(1), "400": float64(0)}; code != 200 || !reflect.DeepEqual(out["counts"], want) {
+	code, out := do(`{"stream_ids":[100,200,400,999999,1000000,1009006]}`)
+	if want := map[string]any{"100": float64(2), "200": float64(1), "400": float64(0), "999999": float64(1), "1000000": float64(1), "1009006": float64(1)}; code != 200 || !reflect.DeepEqual(out["counts"], want) {
 		t.Fatalf("counts %d %v, want %v", code, out, want)
 	}
 	many := strings.Repeat("1,", MaxCountStreams) + "1"
