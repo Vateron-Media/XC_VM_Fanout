@@ -1,0 +1,8 @@
+{
+  "max_fresh_gap_s": 3.0,
+  "max_first_frame_s": 10.0,
+  "max_video_pts_gap_s": 0.5,
+  "max_video_pts_backstep_s": 0.1,
+  "max_capture_mib": 256,
+  "reason": "Local H.264 synthetic fixtures have no B-frames and move continuously. Allow six missing 2-fps observations, 0.5 s of media gap and 0.1 s of clock backstep; these are test-fixture acceptance limits, not production SLAs. The byte limit fails a scenario instead of shortening a successful capture."
+}

@@ -1,7 +1,12 @@
 # xc_fanout — end-to-end test bench
 
+For the PC-only continuous-source runner, minute-long checks and individual scenario
+commands, see the [English guide](../docs/en/13-testing.md) or
+[русское руководство](../docs/ru/13-testing.md).
+The Docker/Go integration suite described below is a separate entry point.
+
 A self-contained bench that exercises the [`xc_fanout`](../cmd/xc_fanout) daemon against a
-realistic live source, covering every mode the daemon branches on: source acquisition
+realistic live source, covering selected modes of source acquisition
 (direct MPEG-TS, HLS-remux, failover, off-air, push, launch), delivery (live TS, plain HLS,
 encrypted HLS) and lifecycle (grace reaping, viewer reconciliation, rate telemetry, stalled-viewer
 eviction, teardown).
@@ -34,7 +39,7 @@ compose exits with the suite's status. Rebuild the daemon by re-running with `--
 
 ## Run locally (no Docker)
 
-Requires Go ≥ 1.21 and ffmpeg (with `libx264` + `aac`).
+Requires Go ≥ 1.23 for the root daemon build and ffmpeg (with `libx264` + `aac`).
 
 ```bash
 # 0. build the daemon (from the repo root)
@@ -79,7 +84,7 @@ XC_FANOUT_BIN=/tmp/xc_fanout ORIGIN=http://127.0.0.1:18080 FFMPEG=ffmpeg \
 | Test | What it proves |
 |------|----------------|
 | `TestPullDirectTS_FanoutSingleUpstream` | Direct TS streams through; 2 viewers → 1 upstream pull. |
-| `TestPullHLSSource_Remux` | HLS source is remuxed to TS by ffmpeg before reaching a viewer. |
+| `TestPullHLSSource_Remux` | HLS source is remuxed to TS before reaching a viewer; the current auto backend may use the native reader. |
 | `TestFailover` | A dead first URL falls through to the next candidate. |
 | `TestOffAir` | A connected-but-silent source reads `running` + `has_data=false`. |
 | `TestDaemonHLS_Plaintext` | In-memory HLS yields a playlist + a valid TS segment. |

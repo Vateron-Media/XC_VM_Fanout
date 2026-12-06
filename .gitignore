@@ -3,3 +3,19 @@
 /out/
 *.log
 graphify-out/
+
+# Python bytecode and local test caches.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.playwright-mcp/
+
+# Local test runs: media, metrics, generated plots, state and diagnostics.
+# Reviewed reports and selected figures belong in docs/.
+/test/reports/*
+!/test/reports/README.md
+
+# Go test executables and coverage generated at the repository root.
+/*.test
+/coverage.out
+/coverage.html
