@@ -21,6 +21,26 @@ import (
 // path. Nothing the daemon writes to a log may contain it.
 const thePassword = "s3cr3t-pw"
 
+func TestInvalidProxyCredentialsAreNotLogged(t *testing.T) {
+	for _, scheme := range []string{"", "http://"} {
+		t.Run(scheme, func(t *testing.T) {
+			sink := captureLog(t)
+			Run(context.Background(), Source{
+				URLs:  []string{"http://origin.invalid/live.ts"},
+				Proxy: scheme + "joe:" + thePassword + "@host name:3128",
+				Label: "1234",
+			}, 12032, func([]byte) {})
+			out := sink.String()
+			if strings.Contains(out, thePassword) {
+				t.Errorf("invalid proxy credentials survived in the log: %s", out)
+			}
+			if !strings.Contains(out, "host name") || !strings.Contains(out, "invalid character") {
+				t.Errorf("invalid proxy log lost its host or reason: %s", out)
+			}
+		})
+	}
+}
+
 // TestSourceCredentialsAreNotLogged: an XC source URL is
 // http://host:8080/live/<user>/<pass>/<id>.ts, so every line that prints the
 // URL prints the account password — and a provider answering 403 makes the

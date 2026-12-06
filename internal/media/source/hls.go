@@ -35,10 +35,7 @@ import (
 // the puller goroutine. Per-source rather than package-level, so a stream's proxy
 // and TLS-verification setting reach the segment fetches too.
 func newPullClient(opt Options) *http.Client {
-	return &http.Client{
-		Timeout:   pullRequestTimeout,
-		Transport: opt.transport(8 * time.Second),
-	}
+	return opt.client(opt.transport(8*time.Second), pullRequestTimeout)
 }
 
 // maxHLSSegmentBytes caps a single segment body so a never-ending
@@ -51,11 +48,18 @@ const maxHLSSegmentBytes = 64 << 20
 // size is a misbehaving upstream, not a live window.
 const maxPlaylistBytes = 4 << 20
 
+const maxPlaylistEntries = 1 << 16
+const maxPlaylistURIBytes = 16 << 20
+
 // maxRetainedSegBuf is the largest segment staging buffer a puller will hold on
 // to between segments. Comfortably above any real segment (a 16 Mbps feed at a
 // 6 s target is ~12 MB) and far below maxHLSSegmentBytes, so reuse covers the
 // normal case without one outlier pinning 64 MiB per stream.
 const maxRetainedSegBuf = 16 << 20
+
+// Rotating keys must not retain an unbounded history of URI strings.
+const maxCachedHLSKeys = 64
+const maxCachedHLSKeyURI = 4 << 10
 
 // maxHLSConsecutiveFails is how many consecutive failures of one KIND (segment
 // fetches, or manifest fetch/parse) close the pipe so the puller backs off and
@@ -528,6 +532,11 @@ func (p *hlsPuller) pace() bool {
 
 func (p *hlsPuller) run(initial *hlsPlaylist) {
 	defer p.pw.Close()
+	defer func() {
+		if recover() != nil {
+			p.pw.CloseWithError(fmt.Errorf("%w: HLS worker parser panic", ErrFormat))
+		}
+	}()
 	// This client is ours alone and nothing can reach it once this goroutine
 	// returns, so drain its pool on the way out. A connection left in it would
 	// stay open, with its reader goroutine, until IdleConnTimeout expired it 90s
@@ -1083,6 +1092,7 @@ func (p *hlsPuller) remuxFragment(body []byte) ([]byte, error) {
 	// One merged, decode-ordered list. Each entry carries the sample's time on
 	// the common 90 kHz clock, which is both the sort key and what the muxer is
 	// handed — computed once here so Scale runs per sample, not per comparison.
+	clear(p.samples)
 	p.samples = p.samples[:0]
 	if v != nil {
 		for i := range frag.Video {
@@ -1114,6 +1124,10 @@ func (p *hlsPuller) remuxFragment(body []byte) ([]byte, error) {
 	// sample fails.
 	saved := p.mux.Save()
 	out := p.mux.Tables(p.muxBuf[:0])
+	// PES header, first-packet adaptation and final padding, before allocating.
+	fits := func(n int) bool {
+		return ((n+32+183)/184)*188 <= maxHLSSegmentBytes-len(out)
+	}
 	for _, s := range p.samples {
 		if s.video {
 			annexB, aerr := fmp4.AnnexBFromAVCC(p.nalBuf[:0], s.data, v, s.sync)
@@ -1122,6 +1136,10 @@ func (p *hlsPuller) remuxFragment(body []byte) ([]byte, error) {
 				return nil, aerr
 			}
 			p.nalBuf = annexB
+			if !fits(len(annexB)) {
+				p.mux.Restore(saved)
+				return nil, fmt.Errorf("%w: muxed segment exceeds 64 MiB", ErrFormat)
+			}
 			out = p.mux.WriteVideo(out, annexB, s.pts, s.dts, s.sync)
 		} else {
 			adts, aerr := fmp4.ADTS(p.adtsBuf[:0], s.data, a)
@@ -1130,6 +1148,10 @@ func (p *hlsPuller) remuxFragment(body []byte) ([]byte, error) {
 				return nil, aerr
 			}
 			p.adtsBuf = adts
+			if !fits(len(adts)) {
+				p.mux.Restore(saved)
+				return nil, fmt.Errorf("%w: muxed segment exceeds 64 MiB", ErrFormat)
+			}
 			out = p.mux.WriteAudio(out, adts, s.pts)
 		}
 	}
@@ -1171,7 +1193,12 @@ func (p *hlsPuller) keyFor(k *hlsKey) ([]byte, error) {
 		return nil, fmt.Errorf("key %s: %d bytes, want %d", redactURL(k.URI), len(body), aes.BlockSize)
 	}
 	p.keysMu.Lock()
-	p.keys[id] = body
+	if len(id) <= maxCachedHLSKeyURI {
+		if len(p.keys) >= maxCachedHLSKeys {
+			clear(p.keys)
+		}
+		p.keys[id] = body
+	}
 	p.keysMu.Unlock()
 	dlog.Logf("hls", "aes-128 key fetched from %s", redactURL(k.URI))
 	return body, nil
@@ -1378,6 +1405,33 @@ func parseHLSPlaylist(body []byte, base *url.URL) (*hlsPlaylist, error) {
 	if len(body) == 0 {
 		return nil, fmt.Errorf("empty body")
 	}
+	if len(body) > maxPlaylistBytes {
+		return nil, fmt.Errorf("%w: playlist exceeds 4 MiB", ErrFormat)
+	}
+	// Relative references can expand a short manifest into a much larger URI list.
+	entries, uriBytes := 0, 0
+	var budgetErr error
+	resolve := func(raw string) (*url.URL, error) {
+		if budgetErr != nil {
+			return nil, budgetErr
+		}
+		if entries >= maxPlaylistEntries {
+			budgetErr = fmt.Errorf("%w: too many playlist entries", ErrFormat)
+			return nil, budgetErr
+		}
+		u, err := resolveURI(base, raw)
+		if err != nil {
+			return nil, err
+		}
+		n := len(u.String())
+		if n > maxPlaylistURIBytes-uriBytes {
+			budgetErr = fmt.Errorf("%w: resolved playlist URIs exceed 16 MiB", ErrFormat)
+			return nil, budgetErr
+		}
+		entries++
+		uriBytes += n
+		return u, nil
+	}
 	pl := &hlsPlaylist{}
 	// bytes.NewReader, not strings.NewReader(string(body)): the conversion copied
 	// the entire manifest on every poll of every native-HLS stream, for nothing.
@@ -1391,6 +1445,9 @@ func parseHLSPlaylist(body []byte, base *url.URL) (*hlsPlaylist, error) {
 	nextOffset := map[string]int64{} // per URI: where an offset-less range continues
 	expectVariantURI := false
 	for sc.Scan() {
+		if budgetErr != nil {
+			return nil, budgetErr
+		}
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
@@ -1427,7 +1484,7 @@ func parseHLSPlaylist(body []byte, base *url.URL) (*hlsPlaylist, error) {
 				case strings.HasPrefix(kv, "METHOD="):
 					key.Method = strings.ToUpper(strings.Trim(strings.TrimPrefix(kv, "METHOD="), `"`))
 				case strings.HasPrefix(kv, "URI="):
-					if u, err := resolveURI(base, strings.Trim(strings.TrimPrefix(kv, "URI="), `"`)); err == nil {
+					if u, err := resolve(strings.Trim(strings.TrimPrefix(kv, "URI="), `"`)); err == nil {
 						key.URI = u
 					}
 				case strings.HasPrefix(kv, "IV="):
@@ -1454,7 +1511,7 @@ func parseHLSPlaylist(body []byte, base *url.URL) (*hlsPlaylist, error) {
 			for _, kv := range splitAttrs(strings.TrimPrefix(line, "#EXT-X-MAP:")) {
 				if strings.HasPrefix(kv, "URI=") {
 					raw := strings.Trim(strings.TrimPrefix(kv, "URI="), `"`)
-					if u, err := resolveURI(base, raw); err == nil {
+					if u, err := resolve(raw); err == nil {
 						pl.MapURI = u
 					}
 				}
@@ -1484,7 +1541,7 @@ func parseHLSPlaylist(body []byte, base *url.URL) (*hlsPlaylist, error) {
 				pl.DemuxedAudio = map[string]bool{}
 			}
 			pl.DemuxedAudio[g] = true
-			if ru, rerr := resolveURI(base, attrValue(attrs, "URI")); rerr == nil {
+			if ru, rerr := resolve(attrValue(attrs, "URI")); rerr == nil {
 				if pl.Renditions == nil {
 					pl.Renditions = map[string][]hlsRendition{}
 				}
@@ -1511,7 +1568,7 @@ func parseHLSPlaylist(body []byte, base *url.URL) (*hlsPlaylist, error) {
 			// Other tag we don't model — keep walking.
 		default:
 			// URI line.
-			u, err := resolveURI(base, line)
+			u, err := resolve(line)
 			if err != nil {
 				continue
 			}
@@ -1549,6 +1606,9 @@ func parseHLSPlaylist(body []byte, base *url.URL) (*hlsPlaylist, error) {
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
+	}
+	if budgetErr != nil {
+		return nil, budgetErr
 	}
 	return pl, nil
 }

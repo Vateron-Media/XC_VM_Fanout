@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/shared/netguard"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/shared/redact"
 )
 
@@ -21,14 +22,14 @@ import (
 // stream reaches its source the same way whether it goes down the native path or
 // the ffmpeg one. The upstream project used package-level HTTP clients with
 // ProxyFromEnvironment and default TLS verification; neither is usable here — a
-// panel source routinely needs its OWN proxy, and source_insecure defaults to
-// true precisely because those upstreams commonly present self-signed or
-// mismatched certificates.
+// panel source routinely needs its OWN proxy, while source_insecure is only an
+// explicit compatibility opt-out for a trusted legacy origin.
 type Options struct {
-	UserAgent string // sent unless the caller set one in Header
-	Cookie    string // value of the Cookie header, if any
-	Proxy     string // "host:port" HTTP proxy, optional
-	Insecure  bool   // skip upstream TLS certificate verification
+	UserAgent    string // sent unless the caller set one in Header
+	Cookie       string // value of the Cookie header, if any
+	Proxy        string // "host:port" HTTP proxy, optional
+	Insecure     bool   // skip upstream TLS certificate verification
+	BlockPrivate bool   // refuse non-public HTTP(S) destinations
 	// Headers are extra request headers as raw "Key: value" lines. They apply
 	// to every fetch this package makes for the source — the playlist AND each
 	// segment — because an upstream that gates on a header gates on all of it.
@@ -42,7 +43,8 @@ type Options struct {
 	// on a separate CDN name; sending the origin's vhost to that CDN is the 404
 	// the line exists to avoid. Empty means "unknown", where the line still
 	// applies: it is the most specific thing anyone said about the source.
-	hostScope string
+	hostScope  string
+	httpsScope bool
 }
 
 // scopedTo pins the configured Host override to the host of the URL the source
@@ -51,6 +53,7 @@ type Options struct {
 func (o Options) scopedTo(u *url.URL) Options {
 	if o.hostScope == "" && u != nil {
 		o.hostScope = u.Host
+		o.httpsScope = u.Scheme == "https"
 	}
 	return o
 }
@@ -61,7 +64,7 @@ func (o Options) hostInScope(req *http.Request) bool {
 	if o.hostScope == "" || req.URL == nil {
 		return true
 	}
-	return strings.EqualFold(req.URL.Host, o.hostScope)
+	return strings.EqualFold(req.URL.Host, o.hostScope) && (!o.httpsScope || req.URL.Scheme == "https")
 }
 
 // Timeouts. Bounded fetches (playlists, segments) get a whole-request deadline;
@@ -141,6 +144,17 @@ func (o Options) transport(dialWait time.Duration) *http.Transport {
 		tr.Proxy = http.ProxyURL(pu)
 	}
 	return tr
+}
+
+func (o Options) client(transport *http.Transport, timeout time.Duration) *http.Client {
+	if o.BlockPrivate && transport.Proxy == nil {
+		transport.DialContext = netguard.PublicDialContext(transport.DialContext)
+	}
+	return &http.Client{
+		Transport:     &netguard.Transport{Base: transport, BlockPrivate: o.BlockPrivate},
+		CheckRedirect: netguard.CheckRedirect(o.BlockPrivate),
+		Timeout:       timeout,
+	}
 }
 
 // proxyURL resolves the configured proxy. The panel sends a bare "host:port",

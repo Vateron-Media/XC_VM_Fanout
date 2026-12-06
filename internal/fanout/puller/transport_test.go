@@ -8,10 +8,12 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"testing"
 
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/defaults"
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/shared/netguard"
 )
 
 // TestTransportIsBounded pins the transport bounds. A zero-value http.Transport
@@ -23,9 +25,13 @@ func TestTransportIsBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr, ok := c.Transport.(*http.Transport)
+	guard, ok := c.Transport.(*netguard.Transport)
 	if !ok {
 		t.Fatalf("transport is %T", c.Transport)
+	}
+	tr, ok := guard.Base.(*http.Transport)
+	if !ok {
+		t.Fatalf("guard base transport is %T", guard.Base)
 	}
 	for _, cse := range []struct {
 		name string
@@ -46,6 +52,33 @@ func TestTransportIsBounded(t *testing.T) {
 	if c.Timeout != 0 {
 		t.Errorf("Client.Timeout = %v, must stay 0 — the body is a live stream", c.Timeout)
 	}
+}
+
+func TestPrivateProxyIsAllowedForPublicDestination(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = rw.Flush()
+		if _, err := http.ReadRequest(rw.Reader); err == nil {
+			_, _ = rw.WriteString("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+			_ = rw.Flush()
+		}
+	}))
+	defer proxy.Close()
+	pu, _ := url.Parse(proxy.URL)
+	c, err := httpClient(Source{Proxy: pu.Host, BlockPrivate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Get("http://8.8.8.8/live.ts")
+	if err != nil {
+		t.Fatalf("public destination through private proxy: %v", err)
+	}
+	resp.Body.Close()
 }
 
 // TestProbeReusesConnection: one client per puller means the reconnect loop

@@ -35,6 +35,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/shared/redact"
+
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
@@ -53,14 +55,19 @@ const (
 // source URL, or "Loopback: #<id>" — whatever it wants echoed back in logs and
 // in `streams_servers.current_source`) and the command that serves it.
 //
-// Cmd is a shell command line, because that is what StreamProcess::buildLive
-// (ffmpeg) and StreamProcess::buildNativeLive (`xc_fanout remux`) produce and
-// re-deriving it here is exactly what this design avoids. It must arrive
+// Cmd is the quoted argument line that StreamProcess::buildLive (ffmpeg) and
+// StreamProcess::buildNativeLive (`xc_fanout remux`) produce. The daemon parses
+// it without a shell and replaces argv[0] with its trusted binary path. It must arrive
 // WITHOUT buildLive's trailing redirect-and-background tail: the daemon
 // supervises the process, so it needs to be its parent and to reap it itself.
 type Source struct {
 	Label string `json:"label"`
 	Cmd   string `json:"cmd"`
+	// DriverID selects an executable from the root-owned daemon allowlist.
+	// DriverArgs are passed as argv; no client executable or shell line is used.
+	DriverID        string   `json:"driver_id,omitempty"`
+	DriverArgs      []string `json:"driver_args,omitempty"`
+	DriverProbeArgs []string `json:"driver_probe_args,omitempty"`
 	// FallbackCmd is run in Cmd's place once Cmd has exited ExitUnsupported or
 	// ExitCrashed — the same source, through a pipeline that can take it. The
 	// panel sets it when Cmd is the native remuxer and the node's source backend
@@ -156,6 +163,18 @@ func (s *Spec) valid() error {
 		return errors.New("spec carries no sources")
 	}
 	for i, src := range s.Sources {
+		if src.DriverID != "" {
+			if src.Cmd != "" || src.FallbackCmd != "" || src.ProbeCmd != "" {
+				return fmt.Errorf("source %d mixes a structured driver with client commands", i)
+			}
+			if len(src.DriverArgs) > 256 || len(src.DriverProbeArgs) > 256 {
+				return fmt.Errorf("source %d carries too many driver arguments", i)
+			}
+			continue
+		}
+		if len(src.DriverArgs) != 0 || len(src.DriverProbeArgs) != 0 {
+			return fmt.Errorf("source %d carries driver arguments without a driver id", i)
+		}
 		if src.Cmd == "" {
 			return fmt.Errorf("source %d has an empty command", i)
 		}
@@ -231,6 +250,9 @@ type Process interface {
 // and given to the process, matching where buildLive used to redirect it.
 type Launcher func(ctx context.Context, cmdline, stderrPath string) (Process, error)
 
+type DriverLauncher func(ctx context.Context, id string, args []string, stderrPath string) (Process, error)
+type DriverProber func(ctx context.Context, id string, args []string) bool
+
 // Supervisor holds every stream this node is supervising.
 type Supervisor struct {
 	mu    sync.Mutex
@@ -244,20 +266,24 @@ type Supervisor struct {
 	// handing over a whole node does not queue its streams behind one another.
 	idLocks map[string]*sync.Mutex
 
-	launch Launcher
+	launch   Launcher
+	validate func(Source) error
 	// hasData reports whether bytes arrived for the stream AFTER since — the
 	// moment this start was launched. "Has this stream ever had data" is not the
 	// question: the daemon's Stream outlives every encoder, so once a channel had
 	// data at all, every later start would be confirmed on its first poll — a
 	// dead source then never counts as a failed start, stop_failures never fires
 	// and the backup source is never tried.
-	hasData func(id string, since time.Time) bool
-	vitals  VitalsFunc    // what the output looks like right now
-	probe   Prober        // is a source reachable, without starting it
-	find    ProcessFinder // is this pid alive, and what is it running
-	killPID func(pid int) // end an adopted (non-child) process
-	now     func() time.Time
-	sleep   func(context.Context, time.Duration) bool
+	hasData      func(id string, since time.Time) bool
+	vitals       VitalsFunc // what the output looks like right now
+	probe        Prober     // is a source reachable, without starting it
+	drivers      map[string]string
+	driverLaunch DriverLauncher
+	driverProbe  DriverProber
+	find         ProcessFinder // is this pid alive, and what is it running
+	killPID      func(pid int) // end an adopted (non-child) process
+	now          func() time.Time
+	sleep        func(context.Context, time.Duration) bool
 
 	// healthTick is how often a running stream is judged. A minute is the
 	// coarsest it may be: the panel's scheduled auto-restart matches on HH:MM, so
@@ -280,13 +306,10 @@ const audioLossRetryDefault = 300 * time.Second
 // direct form of the question the panel could only answer by polling for a
 // playlist file. A nil hasData treats a live process as started.
 func New(launch Launcher, hasData func(id string, since time.Time) bool) *Supervisor {
-	if launch == nil {
-		launch = shellLauncher
-	}
 	if hasData == nil {
 		hasData = func(string, time.Time) bool { return true }
 	}
-	return &Supervisor{
+	s := &Supervisor{
 		procs:          make(map[string]*stream),
 		idLocks:        make(map[string]*sync.Mutex),
 		launch:         launch,
@@ -295,10 +318,24 @@ func New(launch Launcher, hasData func(id string, since time.Time) bool) *Superv
 		sleep:          sleepCtx,
 		healthTick:     5 * time.Second,
 		audioLossRetry: audioLossRetryDefault,
-		probe:          shellProber,
+		probe:          CommandProber("ffmpeg"),
 		find:           findProcess,
 		killPID:        killProcess,
 	}
+	if launch == nil {
+		exe, _ := os.Executable()
+		s.WithCommands("ffmpeg", exe)
+	}
+	return s
+}
+
+// WithCommands installs trusted launch/probe paths and rejects unsupported
+// commands before a hand-over replaces a running stream or its PHP monitor.
+func (s *Supervisor) WithCommands(encoder, fanout string, additionalEncoders ...string) *Supervisor {
+	s.launch = CommandLauncher(encoder, fanout, additionalEncoders...)
+	s.probe = CommandProber(encoder)
+	s.validate = commandValidator(encoder, fanout, additionalEncoders...)
+	return s
 }
 
 // WithVitals supplies the stream-health source the watch loop judges against.
@@ -314,6 +351,15 @@ func (s *Supervisor) WithVitals(v VitalsFunc) *Supervisor {
 // still fails over when a start fails, which needs no probe.
 func (s *Supervisor) WithProber(p Prober) *Supervisor {
 	s.probe = p
+	return s
+}
+
+// WithDrivers installs the root-owned executable allowlist used by structured
+// module sources. Unknown IDs are rejected before supervision starts.
+func (s *Supervisor) WithDrivers(drivers map[string]string) *Supervisor {
+	s.drivers = drivers
+	s.driverLaunch = CommandDriverLauncher(drivers)
+	s.driverProbe = CommandDriverProber(drivers)
 	return s
 }
 
@@ -403,6 +449,17 @@ func (s *Supervisor) Supervise(id string, spec Spec) error {
 	spec.normalise()
 	if err := spec.valid(); err != nil {
 		return err
+	}
+	for i, src := range spec.Sources {
+		if src.DriverID != "" {
+			if _, ok := s.drivers[src.DriverID]; !ok {
+				return fmt.Errorf("source %d names unknown driver %q", i, src.DriverID)
+			}
+		} else if s.validate != nil {
+			if err := s.validate(src); err != nil {
+				return fmt.Errorf("source %d: %w", i, err)
+			}
+		}
 	}
 
 	l := s.idLock(id)
@@ -622,7 +679,7 @@ func (st *stream) run(ctx context.Context) {
 			// it a fallback: that is a choice of pipeline, not a failed start, so
 			// it neither counts towards stop_failures nor waits out the fail sleep.
 			if errors.Is(err, errUnsupported) && st.switchToFallback(src) {
-				dlog.Logf("monitor", "id=%s %v; switching source %q to its fallback command", st.id, err, src.Label)
+				dlog.Logf("monitor", "id=%s %v; switching source %q to its fallback command", st.id, err, redact.URL(src.Label))
 				continue
 			}
 			consecutiveFails++
@@ -642,7 +699,7 @@ func (st *stream) run(ctx context.Context) {
 			// asked, and one that does not answer is walked past at once.
 			if consecutiveFails == 1 && st.sourceStillProbes(ctx, src) {
 				dlog.Logf("monitor", "id=%s source %q still answers its probe; retrying it before walking the list",
-					st.id, src.Label)
+					st.id, redact.URL(src.Label))
 			} else {
 				st.advanceAfterFailure()
 			}
@@ -690,7 +747,7 @@ func (st *stream) run(ctx context.Context) {
 		} else {
 			st.emit(EventStreamRestart, src.Label)
 		}
-		dlog.Logf("monitor", "id=%s started pid=%d source=%q", st.id, proc.Pid(), src.Label)
+		dlog.Logf("monitor", "id=%s started pid=%d source=%q", st.id, proc.Pid(), redact.URL(src.Label))
 
 		// Watch until the encoder exits or a health rule condemns it.
 		verdict := st.watch(ctx, proc)
@@ -735,7 +792,7 @@ func (st *stream) run(ctx context.Context) {
 			// it says so the same way it does at startup.
 			werr := proc.Wait()
 			if isUnsupportedExit(werr) && st.switchToFallback(src) {
-				dlog.Logf("monitor", "id=%s source %q became unservable by its command; switching to its fallback", st.id, src.Label)
+				dlog.Logf("monitor", "id=%s source %q became unservable by its command; switching to its fallback", st.id, redact.URL(src.Label))
 				continue
 			}
 			// Why it ended is the first thing an operator asks, and the exit
@@ -862,7 +919,7 @@ func (st *stream) watch(ctx context.Context, proc Process) healthVerdict {
 		// Running on a backup: has the preferred feed come back?
 		if st.dueForBackupCheck(now) {
 			spec := st.spec_()
-			if idx := backupSwitch(ctx, sup.probe, spec.Sources, st.sourceIndex()); idx >= 0 {
+			if idx := backupSwitch(ctx, sup.probeSource, spec.Sources, st.sourceIndex()); idx >= 0 {
 				return healthVerdict{
 					event:        EventPrioritySwitch,
 					reason:       fmt.Sprintf("higher-priority source %d is reachable again", idx),
@@ -1171,7 +1228,13 @@ func (st *stream) startOnce(ctx context.Context, src Source) (Process, bool, err
 
 	cmd, fallback := st.commandFor(src)
 	launchedAt := st.sup.now()
-	proc, err := st.sup.launch(ctx, cmd, spec.ErrorsPath)
+	var proc Process
+	var err error
+	if src.DriverID != "" && !fallback {
+		proc, err = st.sup.driverLaunch(ctx, src.DriverID, src.DriverArgs, spec.ErrorsPath)
+	} else {
+		proc, err = st.sup.launch(ctx, cmd, spec.ErrorsPath)
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("launch: %w", err)
 	}
@@ -1550,18 +1613,22 @@ func (st *stream) emit(action, source string) {
 		ServerID: spec.ServerID,
 		StreamID: sid,
 		Action:   action,
-		Source:   source,
+		Source:   redact.URL(source),
 		Time:     st.sup.now().Unix(),
 	})
 	if err != nil {
 		return
 	}
-	f, err := os.OpenFile(spec.LogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(spec.LogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		dlog.Logf("monitor", "id=%s could not open stream log %s: %v", st.id, spec.LogPath, err)
 		return
 	}
 	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		dlog.Logf("monitor", "id=%s could not restrict stream log permissions: %v", st.id, err)
+		return
+	}
 	if _, err := f.WriteString(base64.StdEncoding.EncodeToString(b) + "\n"); err != nil {
 		dlog.Logf("monitor", "id=%s could not append to stream log: %v", st.id, err)
 	}

@@ -109,7 +109,7 @@ never push the daemon into a pathological state.
 | `write_timeout_sec` | `15` | `1…600` | Absolute deadline for a `Follow` run: all its writes and `Flush` to a live-TS viewer. |
 | `chunk_bytes` | `12032` | `188…4 MiB` | Source read size for daemon-pulled streams (rounded down to a multiple of 188). |
 | `max_gop_bytes` | `10528000` | `1 MiB…256 MiB` | Cap on a single ring block. A source that gives no keyframe within this many bytes has a block **cut** here (see [Sources without keyframes](04-internals.md#sources-without-keyframes)). |
-| `source_insecure` | `true` | — | Skip upstream TLS verification when pulling HTTPS sources. `true` because the panel commonly pulls upstreams with self-signed / mismatched certs; set `false` to require valid certificates. |
+| `source_insecure` | `false` | — | Skip upstream TLS verification when pulling HTTPS sources. Leave `false` to require valid certificates; enable only for a trusted legacy origin. |
 | `idle_buffer_grace_sec` | `30` | `0…3600` | No-viewer window before the ring collapses (`0` = the idle gate is off). See [The idle-buffer gate](#the-idle-buffer-gate). |
 | `idle_buffer_ratio` | `0.5` | `0.1…1` | Fraction of the buffer kept while a stream is unwatched. HLS is still cut from the reduced ring, so the channel stays openable. |
 | `viewer_idle_timeout_sec` | `30` | `0`, or `5…3600` | Drop a live-TS viewer that has received **nothing** for this long (`0` = never). This is what bounds a ghost on an off-air stream — `write_timeout_sec` can only fire while there are bytes to write. See [Guarding against stalled and idle viewers](04-internals.md#guarding-against-stalled-and-idle-viewers). |
@@ -133,7 +133,7 @@ A minimal file the daemon writes on a fresh node:
   "write_timeout_sec": 15,
   "chunk_bytes": 12032,
   "max_gop_bytes": 10528000,
-  "source_insecure": true,
+  "source_insecure": false,
   "default_prebuffer_sec": 0,
   "idle_buffer_grace_sec": 30,
   "idle_buffer_ratio": 0.5,
@@ -307,6 +307,74 @@ xc_fanout -id test -in ./sample.ts
 # Test a single stream from an external URL
 xc_fanout -id test -source https://example/live.m3u8 -ua "Mozilla/5.0"
 ```
+
+## Encoder allowlist
+
+`-ffmpeg` is always trusted as the default encoder. Additional CPU, GPU, or legacy builds used by
+panel supervision must be listed in the root-owned `-encoder-config` file (default:
+`/etc/xc_vm/fanout-encoders.json`). The file has the same ownership and mode rules as the driver
+allowlist below and maps operator-defined IDs to exact absolute paths:
+
+```json
+{"gpu":"/home/xc_vm/bin/ffmpeg_bin/7.1-gpu/ffmpeg","legacy":"/home/xc_vm/bin/ffmpeg_bin/4.0/ffmpeg"}
+```
+
+XC_VM's root signals cron writes this file from the installed validated FFmpeg builds.
+The client command may select only an exact listed path; matching an untrusted path by basename is
+not allowed. Changes take effect after a daemon restart.
+
+The same allowlist applies to the `ffmpeg` field of source registrations. An omitted value uses
+the daemon's configured encoder; an unlisted caller-supplied path is refused.
+
+## Structured module drivers
+
+Module drivers are disabled unless `-driver-config` names a trusted allowlist (default:
+`/etc/xc_vm/fanout-drivers.json`). The file is a JSON object from driver ID to absolute executable
+path, must be owned by root, and must not be group/other writable:
+
+```json
+{"acme-dash":"/usr/local/libexec/xcvm/acme-dash"}
+```
+
+A monitor source selects it with `driver_id`, `driver_args`, and optional `driver_probe_args`.
+Client executable paths and shell commands are rejected for structured drivers; an unknown ID is
+rejected before supervision starts. Changes to the allowlist take effect after a daemon restart.
+
+Agent/Fanout self-heal remains fail-closed until the XCSEC-5 signed-manifest format and the
+root-owned public-key path are available on the epic branch. A release-provided `SHA256SUMS` file
+alone is not accepted as authenticity proof.
+
+## Runtime limits
+
+Sources managed by Go, including the pinned FFmpeg backend and automatic FFmpeg fallback,
+fetch HTTP(S) resources through Go's TLS, redirect, destination and credential-scope checks.
+HLS and DASH references are mapped through a bounded local fetch service; the converter receives
+neither provider headers nor proxy credentials. Explicit operator monitor commands and approved
+module drivers retain their separate trusted-pipeline contract.
+
+The control socket is owner-only (`0600`): Unix permissions authenticate access by the daemon's
+user or root. Existing socket-directory permissions are preserved. Encoder, fallback and probe
+commands are checked before a hand-over replaces a running stream; an unsupported command is
+refused so the panel can retain its PHP monitor.
+
+Native readers apply these per-stream parsing and output budgets:
+
+| Resource | Limit |
+|---|---|
+| HLS manifest / fMP4 init | 4 MiB each |
+| Manifest references | 65,536 entries and 16 MiB of resolved URIs |
+| fMP4 fragment / HLS muxed output | 64 MiB each |
+| fMP4 samples / AAC frames | 65,536 per segment |
+| fMP4 init tracks / descriptor depth | 16 / 32 |
+| MP4 boxes / video NAL units | 65,536 per box level / access unit |
+| Video access unit | 16 MiB |
+| TS unit / merge output batch | 4 MiB; 8 units queued per input |
+| Cached AES keys / proxy transports | 64 each; key URIs over 4 KiB are fetched without caching |
+| Proxy CONNECT response headers | 1 MiB by default |
+| FFmpeg fetch service | 64 origins, 8 concurrent fetches, 4 MiB manifest input / 8 MiB rewritten output |
+
+Exceeding a budget returns an error for the affected stream. Reader-worker failures close that
+stream's pipe without terminating the daemon.
 
 ## Migration from 0.10.0
 

@@ -20,7 +20,7 @@ jobs:
           fetch-depth: 0          # full history + tags, needed for the changelog
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
+          go-version-file: go.mod
       - name: Build + checksums
         # Invoke via `bash` (not ./release.sh) so a lost executable bit on the
         # tracked file can never fail the release with exit 126 again.

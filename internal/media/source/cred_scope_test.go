@@ -78,6 +78,19 @@ func TestCredentialsDoNotLeaveTheSourceHost(t *testing.T) {
 	})
 }
 
+func TestCredentialsDoNotDowngradeToPlainHTTP(t *testing.T) {
+	opt := Options{UserAgent: "player", Cookie: "session=SECRET", Headers: []string{"X-Token: SECRET"}}.
+		scopedTo(mustParse(t, "https://provider.example/index.m3u8"))
+	req := mustReq(t, "http://provider.example/segment.ts")
+	opt.apply(req)
+	if req.Header.Get("Cookie") != "" || req.Header.Get("X-Token") != "" {
+		t.Fatal("an HTTP segment received HTTPS source credentials")
+	}
+	if req.Header.Get("User-Agent") != "player" {
+		t.Fatal("the non-secret player identity should still be sent")
+	}
+}
+
 func mustParse(t *testing.T, raw string) *url.URL {
 	t.Helper()
 	u, err := url.Parse(raw)

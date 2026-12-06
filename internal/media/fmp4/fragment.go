@@ -6,11 +6,9 @@ package fmp4
 
 import "fmt"
 
-// maxSamplesPerFragment bounds how many samples one trun may declare, so a
-// hostile sample_count cannot drive an unbounded allocation. A million is far
-// above any real segment — a 10 s window at 60 fps is ~600 video samples — and
-// keeps the per-fragment Sample slice to tens of MB in the worst case.
-const maxSamplesPerFragment = 1 << 20
+// A 60-second segment at 192 kHz AAC and 60 fps needs fewer than 16000 samples.
+// The budget applies across every track and moof/trun in the whole segment.
+const maxSamplesPerFragment = 1 << 16
 
 // Sample is one access unit: a frame of video or audio, with the timing the
 // fragment's tables give it.
@@ -47,6 +45,9 @@ type trackDefaults struct {
 // A segment may carry several moof/mdat pairs; each is read in order, so the
 // samples come back in the order they are meant to be played.
 func ParseFragment(b []byte, in *Init) (*Fragment, error) {
+	if len(b) > 64<<20 {
+		return nil, fmt.Errorf("%w: fragment exceeds 64 MiB", ErrFormat)
+	}
 	out := &Fragment{}
 	var pending []byte // the moof waiting for its mdat
 	err := walk(b, func(c box) error {
@@ -193,7 +194,7 @@ func parseTrun(trun, mdat []byte, mdatOff *int, baseDataOffset, dts int64, def t
 	// and comes out of the mdat, so a count past the mdat length is a lie; and
 	// maxSamplesPerFragment caps even a large mdat well above any real segment
 	// (a 10 s segment at 60 fps is ~600 frames) so the allocation stays bounded.
-	if count < 0 || count > len(mdat) || count > maxSamplesPerFragment {
+	if count < 0 || count > len(mdat) || count > maxSamplesPerFragment-len(out.Video)-len(out.Audio) {
 		return dts, fmt.Errorf("%w: trun claims %d samples, mdat holds %d bytes", ErrFormat, count, len(mdat))
 	}
 	off := 4
@@ -258,7 +259,7 @@ func parseTrun(trun, mdat []byte, mdatOff *int, baseDataOffset, dts int64, def t
 		if i == 0 && hasFirstFlags {
 			sflags = firstFlags
 		}
-		if int(size) < 0 || *mdatOff+int(size) > len(mdat) {
+		if size == 0 || uint64(size) > uint64(len(mdat)-*mdatOff) {
 			return dts, fmt.Errorf("%w: sample %d of %d wants %d bytes, %d remain in mdat",
 				ErrFormat, i, count, size, len(mdat)-*mdatOff)
 		}

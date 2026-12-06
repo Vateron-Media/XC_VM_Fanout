@@ -10,6 +10,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +26,7 @@ import (
 // TestShellLauncherRunsAndReaps: the basic contract — a command runs, its pid is
 // real, and Wait returns when it ends.
 func TestShellLauncherRunsAndReaps(t *testing.T) {
-	proc, err := shellLauncher(context.Background(), "exit 0", "")
+	proc, err := shellLauncher(context.Background(), "true", "")
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -150,7 +152,7 @@ func TestShellLauncherWritesStderrWhereThePanelLooks(t *testing.T) {
 	dir := t.TempDir()
 	errPath := filepath.Join(dir, "5.errors")
 
-	proc, err := shellLauncher(context.Background(), "echo 'something broke' 1>&2", errPath)
+	proc, err := shellLauncher(context.Background(), "sh -c 'echo something\\ broke 1>&2'", errPath)
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -162,6 +164,123 @@ func TestShellLauncherWritesStderrWhereThePanelLooks(t *testing.T) {
 	}
 	if !strings.Contains(string(b), "something broke") {
 		t.Errorf("errors file = %q, want the command's stderr", string(b))
+	}
+}
+
+func TestCommandLauncherUsesTrustedExecutableAndRejectsShell(t *testing.T) {
+	dir := t.TempDir()
+	trusted := filepath.Join(dir, "ffmpeg")
+	marker := filepath.Join(dir, "ran")
+	if err := os.WriteFile(trusted, []byte("#!/bin/sh\nprintf ran > \""+marker+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	launch := CommandLauncher(trusted, "/trusted/xc_fanout")
+	proc, err := launch(context.Background(), trusted+" -i source", "")
+	if err != nil {
+		t.Fatalf("trusted launch: %v", err)
+	}
+	_ = proc.Wait()
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("configured executable was not run")
+	}
+	if _, err := launch(context.Background(), "sh -c bad", ""); err == nil {
+		t.Fatal("caller-selected executable accepted")
+	}
+	if _, err := launch(context.Background(), "/attacker/ffmpeg -i source", ""); err == nil {
+		t.Fatal("caller-selected encoder path accepted by basename")
+	}
+	if _, err := launch(context.Background(), "ffmpeg -i x; touch /tmp/no", ""); err == nil {
+		t.Fatal("shell operator accepted")
+	}
+}
+
+func TestCommandLauncherAllowsConfiguredEncoderPath(t *testing.T) {
+	dir := t.TempDir()
+	cpu := filepath.Join(dir, "cpu", "ffmpeg")
+	gpu := filepath.Join(dir, "gpu", "ffmpeg")
+	marker := filepath.Join(dir, "selected")
+	for _, path := range []string{cpu, gpu} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(cpu, []byte("#!/bin/sh\nprintf cpu > \""+marker+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gpu, []byte("#!/bin/sh\nprintf gpu > \""+marker+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	proc, err := CommandLauncher(cpu, "/trusted/xc_fanout", gpu)(context.Background(), gpu+" -i source", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = proc.Wait()
+	if got, _ := os.ReadFile(marker); string(got) != "gpu" {
+		t.Fatalf("selected encoder = %q, want gpu", got)
+	}
+}
+
+func TestCommandLauncherNativeDispatch(t *testing.T) {
+	if os.Getenv("XCVM_TEST_NATIVE_LAUNCH") == "1" {
+		if filepath.Base(os.Args[0]) != "xc_fanout" || os.Args[len(os.Args)-1] != "remux" {
+			os.Exit(19)
+		}
+		os.Exit(0)
+	}
+	t.Setenv("XCVM_TEST_NATIVE_LAUNCH", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch := CommandLauncher("/trusted/ffmpeg", exe)
+	for _, requested := range []string{"xc_fanout", exe} {
+		line := strconv.Quote(requested) + " -test.run=^TestCommandLauncherNativeDispatch$ -- remux"
+		proc, err := launch(context.Background(), line, "")
+		if err != nil {
+			t.Errorf("native launch via %s: %v", requested, err)
+			continue
+		}
+		if err := proc.Wait(); err != nil {
+			t.Errorf("native dispatch via %s: %v", requested, err)
+		}
+	}
+}
+
+func TestSplitCommandPreservesQuotedArguments(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want []string
+	}{
+		{`ffmpeg -metadata '' -headers "" -i input`, []string{"ffmpeg", "-metadata", "", "-headers", "", "-i", "input"}},
+		{`ffmpeg -vf "drawtext=text=a\:b\,c"`, []string{"ffmpeg", "-vf", `drawtext=text=a\:b\,c`}},
+		{`ffmpeg "a\\b\"c\$d"`, []string{"ffmpeg", `a\b"c$d`}},
+		{"ffmpeg \\\n -i input", []string{"ffmpeg", "-i", "input"}},
+	} {
+		got, err := splitCommand(tc.line)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("splitCommand(%q) = %#v, %v; want %#v", tc.line, got, err, tc.want)
+		}
+	}
+}
+
+func TestDriverLauncherUsesAllowlistedPath(t *testing.T) {
+	dir := t.TempDir()
+	trusted := filepath.Join(dir, "driver")
+	marker := filepath.Join(dir, "argv")
+	if err := os.WriteFile(trusted, []byte("#!/bin/sh\nprintf '%s' \"$1\" > \""+marker+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	launch := CommandDriverLauncher(map[string]string{"acme": trusted})
+	proc, err := launch(context.Background(), "acme", []string{"structured-value"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = proc.Wait()
+	if got, _ := os.ReadFile(marker); string(got) != "structured-value" {
+		t.Fatalf("driver argv = %q", got)
+	}
+	if _, err := launch(context.Background(), "unknown", nil, ""); err == nil {
+		t.Fatal("unknown driver accepted")
 	}
 }
 
