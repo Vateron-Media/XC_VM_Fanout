@@ -51,8 +51,7 @@ func TestSourceEditReachesAWatchedChannel(t *testing.T) {
 	}
 
 	m := NewManager(1<<20, 0, 2, 6, time.Second)
-	// The local server proxies a public origin, keeping source validation enabled.
-	a := puller.Source{URLs: []string{"http://8.8.8.8/a.ts"}, Proxy: origin.URL, Backend: puller.BackendNative}
+	a := puller.Source{URLs: []string{origin.URL + "/a.ts"}, Backend: puller.BackendNative}
 	m.Register("7", a, 0)
 	st := m.Get("7")
 	st.attach() // a viewer: the puller runs
@@ -70,7 +69,7 @@ func TestSourceEditReachesAWatchedChannel(t *testing.T) {
 	}
 
 	b := a
-	b.URLs = []string{"http://8.8.8.8/b.ts"}
+	b.URLs = []string{origin.URL + "/b.ts"}
 	m.Register("7", b, 0) // the operator edits the source
 	waitFor("the edited source to be pulled while the channel is watched", func() bool { return count("/b.ts") >= 1 })
 }

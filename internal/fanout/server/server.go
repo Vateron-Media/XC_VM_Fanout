@@ -649,7 +649,7 @@ func (s *Stream) setConfig(src puller.Source, chunk int) bool {
 func sameSource(a, b puller.Source) bool {
 	return slices.Equal(a.URLs, b.URLs) && a.UserAgent == b.UserAgent && a.Proxy == b.Proxy &&
 		a.Cookie == b.Cookie && a.FfmpegBin == b.FfmpegBin && a.Insecure == b.Insecure &&
-		a.BlockPrivate == b.BlockPrivate &&
+		a.Guarded == b.Guarded && a.BlockPrivate == b.BlockPrivate &&
 		slices.Equal(a.Headers, b.Headers) && a.Backend == b.Backend
 }
 
@@ -683,7 +683,8 @@ func (s *Stream) startLocked() {
 			cfg.Backend = s.mgr.backend()
 		}
 		cfg.Insecure = s.mgr.sourceInsecure.Load()
-		cfg.BlockPrivate = true
+		cfg.Guarded = true
+		cfg.BlockPrivate = false
 	}
 	s.lastBackend = cfg.Backend
 	// Record the route each attempt actually takes, so the snapshot can report
@@ -1530,7 +1531,8 @@ func (m *Manager) backend() string {
 // SIGTERM) stops the puller and clears running.
 func (m *Manager) RunPinned(ctx context.Context, id string, src puller.Source, chunk int) {
 	src.Insecure = m.sourceInsecure.Load()
-	src.BlockPrivate = true
+	src.Guarded = true
+	src.BlockPrivate = false
 	if src.Backend == "" {
 		src.Backend = m.backend()
 	}

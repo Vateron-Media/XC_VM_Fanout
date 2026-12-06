@@ -347,7 +347,9 @@ alone is not accepted as authenticity proof.
 ## Runtime limits
 
 Sources managed by Go, including the pinned FFmpeg backend and automatic FFmpeg fallback,
-fetch HTTP(S) resources through Go's TLS, redirect, destination and credential-scope checks.
+fetch HTTP(S) resources through Go's TLS, redirect, protocol and credential-scope checks.
+Loopback and private IP addresses are allowed for sources, redirects and nested resources,
+including the panel's local agent relay and LAN providers.
 HLS and DASH references are mapped through a bounded local fetch service; the converter receives
 neither provider headers nor proxy credentials. Explicit operator monitor commands and approved
 module drivers retain their separate trusted-pipeline contract.

@@ -6,6 +6,8 @@ package puller
 
 import (
 	"context"
+	"crypto/x509"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +17,26 @@ import (
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/defaults"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/shared/netguard"
 )
+
+func TestLocalSourceStillVerifiesTLS(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer origin.Close()
+	client, err := httpClient(Source{Guarded: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get(origin.URL)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	var certificateError x509.UnknownAuthorityError
+	if !errors.As(err, &certificateError) {
+		t.Fatalf("local source TLS error = %v, want an untrusted certificate", err)
+	}
+}
 
 // TestTransportIsBounded pins the transport bounds. A zero-value http.Transport
 // has none of these: a source that accepted a connection and then said nothing

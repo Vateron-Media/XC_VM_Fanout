@@ -227,6 +227,7 @@ type Source struct {
 	FfmpegBin    string // ffmpeg path; "ffmpeg" if empty
 	Label        string // stream id, for debug logging only (no effect on behaviour)
 	Insecure     bool   // skip upstream TLS certificate verification (see -source-insecure)
+	Guarded      bool   // restrict input protocols and fetch ffmpeg resources through Go
 	BlockPrivate bool   // refuse loopback, link-local and private HTTP(S) destinations
 	// Headers are extra request headers as raw "Key: value" lines, for an
 	// upstream that needs more than a User-Agent and a Cookie to answer. A
@@ -478,7 +479,7 @@ func isHLSRefusal(err error) bool {
 func pullOnce(ctx context.Context, client *http.Client, src Source, chunkSize int, publish func([]byte)) error {
 	var lastErr error
 	for _, raw := range src.URLs {
-		if err := validateSource(raw, src.BlockPrivate); err != nil {
+		if err := validateSource(raw, src.Guarded || src.BlockPrivate); err != nil {
 			lastErr = err
 			continue
 		}
@@ -899,7 +900,8 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 		"-probesize", defaults.PullFfmpegProbeSize, "-analyzeduration", defaults.PullFfmpegAnalyzeDuration,
 	}
 	input := raw
-	if src.BlockPrivate {
+	guarded := src.Guarded || src.BlockPrivate
+	if guarded {
 		if err := validateSource(raw, true); err != nil {
 			return err
 		}
@@ -926,7 +928,7 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 	// ffmpeg backend dead for every udp://, rtp:// and file:// source — the
 	// documented kill-switch and the auto fallback both died in under 100ms and
 	// were retried forever. Gate them on the scheme actually being HTTP.
-	if isHTTPScheme(raw) && !src.BlockPrivate {
+	if isHTTPScheme(raw) && !guarded {
 		args = append(args, "-user_agent", src.ua(),
 			// HTTP reconnect (as the panel's own ffmpeg uses) rides out a
 			// transient fetch hiccup during warm-up without dropping the pull.
@@ -976,7 +978,7 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 	cctx, ccancel := context.WithCancel(ctx)
 	defer ccancel()
 	cmd := exec.CommandContext(cctx, bin, args...)
-	if src.BlockPrivate {
+	if guarded {
 		// Inherited proxy bypass rules must not let the child evade the bridge.
 		for _, value := range os.Environ() {
 			key, _, _ := strings.Cut(value, "=")

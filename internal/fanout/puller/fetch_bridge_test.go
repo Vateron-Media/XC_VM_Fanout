@@ -38,27 +38,31 @@ func bridgeTestClient(t *testing.T, bridge *fetchBridge) *http.Client {
 }
 
 func TestStrictFfmpegUsesGuardedFetchBridge(t *testing.T) {
-	bin, args := argRecorder(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = runFfmpeg(ctx, Source{
-		FfmpegBin: bin, BlockPrivate: true, Cookie: "sid=SECRET", Headers: []string{"X-Token: TOKEN"},
-		Proxy: "http://proxy-user:proxy-password@127.0.0.1:9",
-	}, "https://provider.example/live/user/password/42.m3u8?token=TOKEN", time.Second, 12032, func([]byte) {})
-	got := args()
-	input, err := url.Parse(argValue(t, got, "-i"))
-	if err != nil || input.Scheme != "http" || !strings.HasSuffix(input.Hostname(), ".invalid") || input.User != nil {
-		t.Fatalf("unguarded child input %q: %v", input, err)
-	}
-	proxy, err := url.Parse(argValue(t, got, "-http_proxy"))
-	if err != nil || proxy.Scheme != "http" || proxy.Hostname() != "127.0.0.1" || proxy.User != nil {
-		t.Fatalf("child proxy %q: %v", proxy, err)
-	}
-	if hasArg(got, "-headers") || strings.Contains(strings.Join(got, " "), "proxy-password") {
-		t.Fatal("provider headers or upstream proxy credentials reached ffmpeg")
-	}
-	if argValue(t, got, "-protocol_whitelist") != "http,tcp,crypto" || !hasArg(got, "-format_whitelist") {
-		t.Fatal("strict child has no protocol/demuxer limits")
+	for _, blockPrivate := range []bool{false, true} {
+		t.Run(fmt.Sprint("block_private=", blockPrivate), func(t *testing.T) {
+			bin, args := argRecorder(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = runFfmpeg(ctx, Source{
+				FfmpegBin: bin, Guarded: true, BlockPrivate: blockPrivate, Cookie: "sid=SECRET", Headers: []string{"X-Token: TOKEN"},
+				Proxy: "http://proxy-user:proxy-password@127.0.0.1:9",
+			}, "https://provider.example/live/user/password/42.m3u8?token=TOKEN", time.Second, 12032, func([]byte) {})
+			got := args()
+			input, err := url.Parse(argValue(t, got, "-i"))
+			if err != nil || input.Scheme != "http" || !strings.HasSuffix(input.Hostname(), ".invalid") || input.User != nil {
+				t.Fatalf("unguarded child input %q: %v", input, err)
+			}
+			proxy, err := url.Parse(argValue(t, got, "-http_proxy"))
+			if err != nil || proxy.Scheme != "http" || proxy.Hostname() != "127.0.0.1" || proxy.User != nil {
+				t.Fatalf("child proxy %q: %v", proxy, err)
+			}
+			if hasArg(got, "-headers") || strings.Contains(strings.Join(got, " "), "proxy-password") {
+				t.Fatal("provider headers or upstream proxy credentials reached ffmpeg")
+			}
+			if argValue(t, got, "-protocol_whitelist") != "http,tcp,crypto" || !hasArg(got, "-format_whitelist") {
+				t.Fatal("strict child has no protocol/demuxer limits")
+			}
+		})
 	}
 }
 
@@ -814,5 +818,11 @@ func TestRealFfmpegUsesGuardedFetchBridge(t *testing.T) {
 	err = runFfmpeg(ctx, Source{BlockPrivate: true, FfmpegBin: bin, Proxy: proxy.URL}, "http://8.8.8.8/dir/master.m3u8", 3*time.Second, 12032, func(p []byte) { output = append(output, p...) })
 	if (err != nil && err != io.EOF) || len(output) == 0 || output[0] != 0x47 {
 		t.Fatalf("guarded real ffmpeg delivered %d bytes: %v\n%s", len(output), err, logs.String())
+	}
+
+	output = nil
+	err = runFfmpeg(ctx, Source{Guarded: true, FfmpegBin: bin}, proxy.URL+"/dir/master.m3u8", 3*time.Second, 12032, func(p []byte) { output = append(output, p...) })
+	if (err != nil && err != io.EOF) || len(output) == 0 || output[0] != 0x47 {
+		t.Fatalf("guarded local ffmpeg delivered %d bytes: %v\n%s", len(output), err, logs.String())
 	}
 }

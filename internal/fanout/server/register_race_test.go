@@ -28,8 +28,7 @@ func TestRegisterRacingUnregisterStartsNoOrphanPuller(t *testing.T) {
 	origin, count := countingOrigin(t)
 
 	m := NewManager(1<<20, 0, 2, 6, time.Second)
-	// The local server proxies a public origin, keeping source validation enabled.
-	a := puller.Source{URLs: []string{"http://8.8.8.8/a.ts"}, Proxy: origin.URL, Backend: puller.BackendNative}
+	a := puller.Source{URLs: []string{origin.URL + "/a.ts"}, Backend: puller.BackendNative}
 	m.Register("7", a, 0)
 	st := m.Get("7")
 	st.attach() // a TS viewer: refs>0, so a setConfig would start a puller
@@ -43,7 +42,7 @@ func TestRegisterRacingUnregisterStartsNoOrphanPuller(t *testing.T) {
 	m.Unregister("7")
 	// ...and the PUT resumes on the pointer it is still holding.
 	b := a
-	b.URLs = []string{"http://8.8.8.8/b.ts"}
+	b.URLs = []string{origin.URL + "/b.ts"}
 	stOld.setConfig(b, 0)
 	st.detach() // the viewer woken by CloseAll finally unwinds
 

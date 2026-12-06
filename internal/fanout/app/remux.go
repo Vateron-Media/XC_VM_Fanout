@@ -133,7 +133,7 @@ func runRemux(args []string) int {
 			Cookie:       *cookies,
 			Proxy:        strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(*proxy, "http://"), "https://"), "/"),
 			Insecure:     *insecure,
-			BlockPrivate: true,
+			BlockPrivate: false,
 			Headers:      splitHeaders(*headers),
 		},
 		Seg: tsseg.Config{

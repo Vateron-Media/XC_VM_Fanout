@@ -5,13 +5,32 @@
 package fanoutcmd
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/supervisor"
 )
+
+func TestRemuxAllowsLoopbackSource(t *testing.T) {
+	var requests atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer origin.Close()
+	playlist := filepath.Join(t.TempDir(), "1_.m3u8")
+	if got := runRemux([]string{"-loglevel", "quiet", "-i", origin.URL + "/relay/key/1.ts", playlist}); got != 1 {
+		t.Fatalf("unavailable local source: exit %d, want 1", got)
+	}
+	if requests.Load() != 1 {
+		t.Fatal("local source was refused before reaching the relay")
+	}
+}
 
 func TestReadSourceFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "5_.source")
