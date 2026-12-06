@@ -35,7 +35,7 @@ of network and memory, not of worker count.
 - **Pull once, fan out to many** — a viewer is a connection, not a pinned worker, and it reads the one shared ring rather than a per-viewer copy.
 - **HLS in memory** — `.m3u8` + segments produced on the fly, including **AES-128** encryption, with no on-disk segment store.
 - **Pull, push or launch** — the daemon pulls the source itself, or takes a stream a producer pushes into an ingest socket, or feeds one stream straight from flags for testing.
-- **No transcoding for the common case** — an in-process native remuxer serves plain MPEG-TS / HLS sources with **no per-stream `ffmpeg` child**; unsupported sources degrade cleanly to `ffmpeg`.
+- **No transcoding for the common case** — an in-process native remuxer serves plain MPEG-TS / HLS sources with **no per-stream `ffmpeg` child**; unsupported HTTP(S) sources can fall back to `ffmpeg` in `auto` mode.
 - **On-demand lifecycle** — the puller starts on the first viewer and stops after the last one leaves; an idle reaper reclaims resources.
 - **Live, self-healing configuration** — buffer / HLS / idle tuning lives in a JSON file the daemon self-creates, backfills, polls, and applies without a restart.
 - **Bounded memory** — a soft `GOMEMLIMIT` derived from the cgroup or host budget, plus periodic idle-heap scavenging back to the OS.
@@ -45,25 +45,14 @@ of network and memory, not of worker count.
 
 ## How it works
 
-```mermaid
-flowchart LR
-    SRC[Live source<br/>HTTP-TS · HLS · UDP · RTP] -->|pulled once| D
-    subgraph D [xc_fanout daemon]
-        R[In-memory ring<br/>TS + HLS]
-    end
-    D -->|client unix socket| NGINX[nginx]
-    NGINX --> V1[Viewer]
-    NGINX --> V2[Viewer]
-    NGINX --> V3[Viewer …]
-    PHP[XC_VM PHP panel] -->|control unix socket<br/>register / status| D
-```
+![XC_VM and fanout: control and media paths](docs/assets/architecture/en/04-xcvm-ts.png)
 
 The daemon exposes **two HTTP surfaces on separate unix sockets**:
 
 | Surface     | Socket  | Audience               | Purpose                                                                                                       |
 | ----------- | ------- | ---------------------- | ------------------------------------------------------------------------------------------------------------- |
 | **Client**  | `-sock` | nginx-facing (viewers) | `GET /live/<id>`, `GET /hls/<id>/index.m3u8`, `GET /hls/<id>/<seq>.ts`, `GET /healthz`                        |
-| **Control** | `-ctl`  | PHP panel only         | Sources (`/streams/<id>` pull, `/ingest/<id>` push), status and off-air warm-up (`/probe/<id>`), viewer reconciliation and telemetry (`/connections`, `/rates`, `/memory`), the admin overlay (`/signal/<uuid>`) and encoder supervision (`/monitor/<id>`, `/monitors`) |
+| **Control** | `-ctl`  | Local PHP panel and node agent | Sources (`/streams/<id>` pull, `/ingest/<id>` push), status and off-air warm-up (`/probe/<id>`), viewer reconciliation and telemetry (`/connections`, `/rates`, `/memory`), the admin overlay (`/signal/<uuid>`) and encoder supervision (`/monitor/<id>`, `/monitors`) |
 
 ## Installation
 
@@ -83,6 +72,16 @@ installs it atomically, and lets the `service` keepalive respawn the daemon.
 Prebuilt targets: `linux/amd64`, `linux/arm64`, `linux/armv7`, `linux/386`.
 
 ## Usage
+
+For local PC testing: `make help`, `make selftest`, `make smoke`, `make regression`,
+`make load CLIENTS=8 STEPS="1 4 8" DURATION=300`, or `make soak DURATION=14400`.
+Build targets require Go; media profiles require local socket permissions. Persistent
+sources are managed with `make sources-start`, `make sources-catalog` and `make sources-stop`.
+
+Start with the [local daemon guide](docs/en/12-local-start.md), [configuration and API reference](docs/en/README.md),
+[architecture figures](docs/en/11-diagrams.md), [operations checklist](docs/en/12-local-start.md#diagnostics)
+and [PC media bench with scenario commands](docs/en/13-testing.md).
+[Русская документация](docs/ru/README.md) contains the same topics.
 
 The project ships three binaries from one source tree:
 
@@ -131,13 +130,16 @@ split one topic per file:
 | --- | -------------------------------------------------------- | --------------------------------------------------------------------------------- |
 | 01  | [What it is](docs/en/01-what-is-it.md)                   | The problem it solves, in plain terms. Start here.                                |
 | 02  | [Architecture](docs/en/02-architecture.md)               | What it's built from and how bytes travel source → viewer.                        |
-| 03  | [Endpoints](docs/en/03-endpoints.md)                     | Full HTTP reference for both surfaces.                                            |
+| 03  | [Endpoints](docs/en/03-endpoints.md)                     | Route inventory and main HTTP contracts for both surfaces.                        |
 | 04  | [Internals](docs/en/04-internals.md)                     | Fan-out, clean join, prebuffer, HLS segmentation, encryption, source acquisition. |
 | 05  | [Lifecycle](docs/en/05-lifecycle.md)                     | On-demand start/stop, pull/push/launch modes, the reaper.                         |
 | 06  | [Configuration](docs/en/06-configuration.md)             | CLI flags and the live, self-healing JSON config.                                 |
 | 07  | [Integration](docs/en/07-integration.md)                 | How nginx, PHP, `fanout_sync` and binary install fit together.                    |
 | 08  | [Build, test, release](docs/en/08-build-release.md)      | Building, the test layout, cutting a version.                                     |
 | 09  | [Encoder supervision](docs/en/09-encoder-supervision.md) | Runbook for the daemon watching stream encoders.                                  |
+| 11  | [Architecture figures](docs/en/11-diagrams.md) | PNG/SVG: shared ring, TS/HLS, XC_VM control, agents, lifecycle. |
+
+Regenerate the documentation images with `make diagrams` (Python 3 + Graphviz).
 
 Design decisions are recorded as ADRs in [`docs/adr/`](docs/adr/).
 

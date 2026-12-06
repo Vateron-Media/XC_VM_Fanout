@@ -1,0 +1,23 @@
+digraph fanout {
+ graph [rankdir=TB,labelloc=t,label="XC_VM: authorization and live TS delivery"];
+ subgraph cluster_control {
+ label="Control: short PHP request"; color="#c4b5fd";style=rounded;
+ request [label="1. Viewer requests live URL\nnginx calls live.php",fillcolor="#f5f3ff",color="#8b5cf6"];
+ auth [label="2. XC_VM live.php\nauthorization / delivery choice",fillcolor="#f5f3ff",color="#8b5cf6"];
+ ctl [label="3. FanoutClient → control.sock\nproxy: PUT /streams/id + probe",fillcolor="#eff6ff",color="#3b82f6"];
+ handoff [label="4. PHP returns X-Accel-Redirect\n/xc_fanout/id?c=uuid",fillcolor="#f5f3ff",color="#8b5cf6"];
+ request -> auth -> ctl -> handoff [style=dashed];
+ }
+ subgraph cluster_media {
+ label="Media: long-lived connection";color="#93c5fd";style=rounded;
+ src [label="Source / ingest producer",fillcolor="#fff7ed",color="#f97316"];
+ fanout [label="Stream / Hub\none input, shared ring",fillcolor="#eff6ff",color="#3b82f6"];
+ nx [label="5. nginx reads http.sock\nGET /live/id?c=uuid",fillcolor="#eff6ff",color="#3b82f6"];
+ view [label="6. nginx → viewer\ncontinuous MPEG-TS",fillcolor="#ecfdf5",color="#10b981"];
+ src -> fanout -> nx -> view [color="#047857",label="MPEG-TS"];
+ }
+ ctl -> fanout [style=dashed,label=""];
+ handoff -> nx [style=dashed,label=""];
+ sync [label="fanout_sync: GET /connections and /rates\nreconcile UUIDs, pid=0 rows and rates",fillcolor="#f8fafc",color="#94a3b8"];
+ view -> sync [style=invis];
+}

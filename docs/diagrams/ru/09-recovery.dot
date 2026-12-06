@@ -1,0 +1,11 @@
+digraph fanout {
+ graph [rankdir=TB,labelloc=t,label="Отказ источника: разные моменты восстановления"];
+ fail [label="Источник перестал выдавать данные",fillcolor="#fff1f2",color="#e11d48"];
+ detect [label="1. Обнаружение\nпрямой TS: idle read 8 с\nHLS: зависит от target duration",fillcolor="#fff7ed",color="#f97316"];
+ retry [label="2. Состояние / повторная попытка\npuller: ошибка → backoff → URL",fillcolor="#eff6ff",color="#3b82f6"];
+ bytes [label="3. Первые новые TS-байты\nPublish → Hub",fillcolor="#eff6ff",color="#3b82f6"];
+ frame [label="4. Свежий декодированный кадр\nнаблюдается у клиента",fillcolor="#ecfdf5",color="#10b981"];
+ note [label="HTTP/TCP может оставаться открытым\nэто ещё не движение медиаданных",fillcolor="#f8fafc",color="#94a3b8"];
+ fail -> detect -> retry -> bytes -> frame;
+ detect -> note [style=dashed];
+}

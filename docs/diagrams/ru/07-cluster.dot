@@ -1,0 +1,21 @@
+digraph fanout {
+  graph [rankdir=TB, label=< <B>Serve-only LB: управление и медиаданные</B><BR/><FONT POINT-SIZE="11">MAIN relay — отдельная data-plane роль, не замена MAIN API; перенос открытой TCP-сессии не обещан</FONT> >, labelloc=t];
+  main [label="XC_VM MAIN\nAPI, назначения, подписанное состояние", fillcolor="#f5f3ff", color="#8b5cf6"];
+  agent [label="LB xc_agent\nhello / heartbeat / streams\nпроверка подписей, lease", fillcolor="#f5f3ff", color="#8b5cf6"];
+  replica [label="replica/streams/*.json\nлокальные назначенные записи", fillcolor="#f8fafc", color="#94a3b8"];
+  ctl [label="xc_fanout control.sock\n/streams · /ingest · /monitor", fillcolor="#eff6ff", color="#3b82f6"];
+  viewer [label="Зритель", fillcolor="#ecfdf5", color="#10b981"];
+  front [label="Go front\nпубличный HTTP/TLS", fillcolor="#eff6ff", color="#3b82f6"];
+  gw [label="gateway\ntoken + policy + admission", fillcolor="#eff6ff", color="#3b82f6"];
+  hub [label="client handler + Stream/Hub\nвыдача внутри процесса", fillcolor="#eff6ff", color="#3b82f6"];
+  nginx [label="nginx/PHP backend\nтолько переходный режим", fillcolor="#f8fafc", color="#94a3b8"];
+  main -> agent [dir=both,style=dashed,label="API / события ↔ подписанные ответы"];
+  agent -> replica [dir=both,style=dashed,label="проверенные записи\nчтение / запись"];
+  agent -> ctl [dir=both,style=dashed,label="PUT / DELETE\n/events и status"];
+  viewer -> front [dir=both,label="HTTP запрос ↔ ответ"];
+  front -> gw [dir=both,label="доступ / ответ"];
+  gw -> hub [dir=both,label="разрешённый запрос / байты"];
+  gw -> nginx [label="PHP defer, если настроен", color="#64748b", style="dashed"];
+{rank=same;main;viewer;}  subgraph cluster_lb {label="LB";style="rounded";color="#93c5fd";agent;replica;ctl;front;gw;hub;nginx;}
+  ctl -> hub [style=dashed,label="cfg / sources"];
+}

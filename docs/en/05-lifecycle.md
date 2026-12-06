@@ -117,17 +117,7 @@ stops the puller under the usual idle rule. More on the endpoint itself —
 
 ## Full scenario (pull stream, step by step)
 
-```
-1. PHP: PUT /streams/<id> {urls:[…]}      → config registered, puller not running yet
-2. Viewer: GET /live/<id>                 → attach(): refs=1, puller starts
-3. puller: probe → mp2t directly / ffmpeg → Publish(chunk) → Hub (single ring; HLS derived)
-4. More viewers: GET /live / GET /hls/…    → refs grows / lastAccess moves
-5. Viewers leave                           → detach(): refs drops; HLS moves lastAccess
-6a. no viewer/touch ≥ idle_buffer_grace    → reaper: ring collapsed to the idle fraction
-6b. refs=0 and silence ≥ grace             → reaper: puller stopped
-7. New viewer                              → puller starts again (step 2)
-8. PHP: DELETE /streams/<id>               → config cleared, puller stopped, stream removed
-```
+![Pull stream lifecycle](../assets/architecture/en/08-lifecycle.png)
 
 ## Daemon shutdown
 

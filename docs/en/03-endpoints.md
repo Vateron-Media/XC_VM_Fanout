@@ -1,12 +1,12 @@
 # 03. HTTP endpoints
 
-> A complete reference for both of the daemon's HTTP interfaces. For why there are two of them and which
+> Reference for the daemon's Unix-socket HTTP interfaces. For why there are two of them and which
 > sockets they live on, see [02. Architecture](02-architecture.md#two-http-surfaces-on-separate-unix-sockets).
 
 The daemon serves two surfaces:
 
 - **Client** (`-sock`, for nginx/viewers) — video delivery.
-- **Control** (`-ctl`, PHP-only) — stream registration and status.
+- **Control** (`-ctl`, local PHP panel and node agent) — stream registration and status.
 
 Everywhere, `<id>` is the identifier of the stream (a string) under which it is registered.
 
@@ -23,6 +23,7 @@ viewer requests, usually via `X-Accel-Redirect` from `live.php`.
 | `GET /hls/<id>/index.m3u8` | HLS media playlist. |
 | `GET /hls/<id>/<seq>.ts` | HLS segment by number. |
 | `GET /healthz` | Health check. |
+| `GET /file/<id>?m=<manifest>&c=<uuid>` | VOD/timeshift hand-off from a panel-written manifest; supports Range and viewer accounting. See [`files.go`](../../internal/fanout/server/files.go). |
 
 ### `GET /live/<id>` — live TS
 
@@ -34,7 +35,7 @@ Keeps the connection open and continuously streams MPEG-TS to the viewer. The ha
 | Parameter | Type | Meaning |
 |----------|-----|-------|
 | `prebuffer` | seconds (integer) | How much history to "catch up" on entry. The **panel** chooses this (client vs restreamer) and the daemon honors it **as-is, including an explicit `0`** (= current GOP only), bounded only by what the ring holds (`prebuffer_max_sec`). **Absent** = fall back to the `default_prebuffer_sec` [config key](06-configuration.md#per-viewer-prebuffer) (`0` by default). |
-| `c` | uuid | The viewer's connection identifier (passed through by `live.php`). `fanout_sync` uses it to track disconnects and close the `lines_live` row; a queued [`/signal/<uuid>`](#post-signaluuid--admin-send-message-overlay) overlay is matched against it. |
+| `c` | uuid | The viewer's connection identifier (passed through by `live.php`). `fanout_sync` uses it to track disconnects and close the `lines_live` row; a queued [`/signal/<uuid>`](#signal) overlay is matched against it. |
 | `vc` | codec | Source video codec, forwarded by `live.php`. Used only if a "send message" overlay is active for `?c=`, to keep the codec on the transient re-encode; ignored otherwise. |
 
 **What happens on connect:**
@@ -87,14 +88,14 @@ Returns the bytes of the segment numbered `<seq>`.
 
 ### `GET /healthz` — health check
 
-Always `200` with body `ok`. For monitoring/keepalive.
+Always `200` with body `ok`. This checks the client socket and process, not whether a source is producing decodable frames.
 
 ---
 
-## Control surface (PHP-only)
+## Control surface (trusted local callers)
 
 Enabled by the `-ctl` flag. Routing is handled by [`ControlHandler`](../../internal/fanout/server/server.go).
-Only the **PHP panel** talks to this surface.
+The **PHP panel** and local **node agent** use this surface. Keep access limited to trusted local processes.
 
 | Method and path | Purpose |
 |--------------|------------|
@@ -107,7 +108,14 @@ Only the **PHP panel** talks to this surface.
 | `GET /connections` | All uuids of active live-TS viewers (`?detail=1`: with stream and attach time, for the node's agent). |
 | `DELETE /connections/<uuid>` | Disconnect a live-TS viewer (panel kick / connection-limit eviction). |
 | `GET /rates` | Per-viewer average delivery rate (KB/s), keyed by uuid. |
-| `POST /signal/<uuid>` | Queue a one-shot admin "send message" text overlay for one viewer. |
+| `POST`/`PUT /signal/<uuid>` | Queue a one-shot admin "send message" text overlay for one viewer. |
+| `GET /memory` | Heap and ring usage; [response fields](#get-memory--where-the-memory-is). |
+| `GET /streams` / `DELETE /streams` | List registered pull IDs / remove all registered streams. `DELETE` returns `{"unregistered": N}`. |
+| `POST /streams/<id>/ensure` | Start a registered idle stream and wait up to 3 seconds; returns `{"running": bool}`. |
+| `PUT`/`POST`/`GET`/`DELETE /monitor/<id>` | Hand over, inspect or release an encoder; see [supervision runbook](09-encoder-supervision.md). |
+| `POST`/`PUT /monitor/<id>/source` | Force a supervised encoder onto source index `N` with `{"index": N}`. |
+| `GET /monitors` / `GET /monitors/state` | Supervised IDs / aggregate state, daemon PID, acceptance and features. |
+| `GET /events?boot=<boot>&since=<seq>&wait=<sec>` | Agent event feed with `monitor` and `conn_close` events; long poll capped at 25 seconds. See [`events.go`](../../internal/fanout/server/events.go). |
 
 ### `PUT` / `POST` `/streams/<id>` — register a pull source
 
@@ -315,7 +323,9 @@ whose clock the ring cannot read. The heap figures come from `runtime/metrics`, 
 curl -s --unix-socket /home/xc_vm/bin/xc_fanout/sockets/control.sock http://localhost/memory | jq
 ```
 
-### `POST /signal/<uuid>` — admin "send message" overlay
+<a id="signal"></a>
+
+### `POST` / `PUT /signal/<uuid>` — admin "send message" overlay
 
 Queues a **one-shot** text banner to be burned onto the video of the single viewer whose
 connection uuid is `<uuid>` (the `?c=` value). This is the daemon-side replacement for the
@@ -336,10 +346,10 @@ the handler is [`serveSignal`](../../internal/fanout/server/server.go). The body
 | Field | Req. | Meaning |
 |------|:----:|-------|
 | `message` | yes | The text to draw. Escaped for ffmpeg `drawtext` (no shell involved). Empty → `400`. |
-| `font_size` | no | Point size (default 24). |
+| `font_size` | no | Point size (default 20). |
 | `font_color` | no | ffmpeg colour — a name (`white`) or `#RRGGBB`, optionally `name@0.8`. Sanitised; invalid → `white`. |
 | `xy_offset` | no | Position as `"<x>x<y>"`. Absent/malformed → a random position (150–380 × 110–250). |
-| `ttl` | no | Seconds the queued signal stays valid before it expires unshown. `0`/absent = no expiry. |
+| `ttl` | no | Seconds the queued signal stays valid before it expires unshown. `0`/absent = 30 seconds. |
 
 **How it is consumed** (best-effort, one-shot, and it **never** breaks playback):
 
@@ -351,7 +361,7 @@ the handler is [`serveSignal`](../../internal/fanout/server/server.go). The body
 Both consumers pass `?vc=<codec>` (the source video codec, forwarded by `live.php`) so the
 re-encode keeps the stream's codec; absent → `h264`. Requires the daemon to have been started with
 `-ffmpeg` **and** `-font` pointing at a `drawtext`-capable ffmpeg — without them the signal is a
-no-op. **Response:** `204 No Content` once queued (`400` on empty message, `405` on non-POST).
+no-op. `POST` and `PUT` are accepted. **Response:** `204 No Content` once queued (`400` on empty message, `405` on other methods).
 
 > **Fixed in 0.11.4:** the re-encode passed the `drawtext` graph as `-filter_complex` with an
 > unlabeled input pad. ffmpeg 7 refuses to resolve that alongside `-map 0` ("Cannot find a matching
@@ -360,6 +370,27 @@ no-op. **Response:** `204 No Content` once queued (`400` on empty message, `405`
 > segment served instead. It is now passed as `-vf`, which binds on every version.
 
 ---
+
+## Bulk and event contracts
+
+These calls use the trusted control socket. Contracts were checked against code; live validation is blocked on the review host.
+
+```bash
+curl --unix-socket /path/to/control.sock http://localhost/streams
+curl --unix-socket /path/to/control.sock -X POST http://localhost/streams/control/ensure
+curl --unix-socket /path/to/control.sock 'http://localhost/events?wait=25'
+```
+
+- `GET /streams` returns `{"streams":["control"]}` for registered pull sources. Empty registration currently serializes as `{"streams":null}`; list order is unspecified. Push-only streams are not in this list.
+- `DELETE /streams` tears down **all** streams in the live registry, including push listeners and live viewers, and returns `200 {"unregistered":N}`. It is an explicit node-wide operation. Other methods on this exact path return 405.
+- `POST /streams/<id>/ensure` returns `200 {"running":true|false}`. It touches a known stream and waits up to 3 seconds for recent published data; false covers unknown IDs or no data. This does not compose an encoder command and does not prove a decoded frame. Other methods return 405.
+- `GET /events?boot=<boot>&since=<seq>&wait=<seconds>` returns `{"boot":"...","seq":N,"reset":false,"events":[...]}`. Save the returned boot/seq for the next request. The wait is clamped to 0–25 seconds; wrong methods return 405. A new consumer, changed boot or expired cursor receives reset plus current monitor states. The ring holds 4096 events; monitor states are compared every 250 ms. Events include `monitor` and `conn_close`; reset does not replay old connection closures, so reconcile `/connections` too. This feed is in memory, not a durable audit log.
+
+Implementation: [`server.go`](../../internal/fanout/server/server.go) (`serveControlAll`, `EnsureRunning`) and [`events.go`](../../internal/fanout/server/events.go).
+
+### File hand-off contract
+
+`GET /file/<id>?m=<32-hex-manifest-name>&c=<uuid>` is a client-socket route. A trusted panel writes `<name>.json` under `-filesdir`; the request reads and removes it once. Fields are `type`, `parts`, `expires` (Unix seconds), optional `range`, `limit_perc` (0–100), `rate` (bytes/s, 0 disables throttling). Each local part has `path`, nonnegative `offset`, `length` (-1 means to EOF), and must lie under `-fileroots`. A direct-proxy manifest instead has exactly one HTTP(S) `url` part, with no local path. Missing/expired/malformed manifests return 404; invalid parts return 400. Range serving and UUID connection accounting use the same file handler as the in-process gateway. See [`files.go`](../../internal/fanout/server/files.go); this route has not been exercised live in the review environment.
 
 ## Response codes at a glance
 

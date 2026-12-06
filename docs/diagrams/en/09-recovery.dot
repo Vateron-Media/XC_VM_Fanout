@@ -1,0 +1,11 @@
+digraph fanout {
+ graph [rankdir=TB,labelloc=t,label="Source failure: distinct recovery milestones"];
+ fail [label="Source stops delivering data",fillcolor="#fff1f2",color="#e11d48"];
+ detect [label="1. Detection\ndirect TS: 8 s idle read\nHLS: depends on target duration",fillcolor="#fff7ed",color="#f97316"];
+ retry [label="2. State / retry\npuller: error → backoff → URL",fillcolor="#eff6ff",color="#3b82f6"];
+ bytes [label="3. First new TS bytes\nPublish → Hub",fillcolor="#eff6ff",color="#3b82f6"];
+ frame [label="4. Fresh decoded frame\nobserved at the client",fillcolor="#ecfdf5",color="#10b981"];
+ note [label="HTTP/TCP may remain open\nthat does not prove media progress",fillcolor="#f8fafc",color="#94a3b8"];
+ fail -> detect -> retry -> bytes -> frame;
+ detect -> note [style=dashed];
+}

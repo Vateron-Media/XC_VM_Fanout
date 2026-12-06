@@ -1,0 +1,22 @@
+digraph fanout {
+  graph [rankdir=TB, label=< <B>Настройки, энкодер и наблюдение</B><BR/><FONT POINT-SIZE="11">Демон выполняет переданную команду; БД и составление команды остаются у XC_VM</FONT> >, labelloc=t];
+  settings [label="XC_VM SettingsManager\nFanoutConfig::sync", fillcolor="#f5f3ff", color="#8b5cf6"];
+  config [label="config.json\nатомарная запись", fillcolor="#f8fafc", color="#94a3b8"];
+  apply [label="fanout: mtime poll\nManager.ApplyConfig", fillcolor="#eff6ff", color="#3b82f6"];
+  sp [label="XC_VM StreamProcess\nсоставляет команду и Spec", fillcolor="#f5f3ff", color="#8b5cf6"];
+  ctl [label="Control API\n/ingest/id + /monitor/id", fillcolor="#eff6ff", color="#3b82f6"];
+  sup [label="supervisor\nзапуск, здоровье, restart", fillcolor="#eff6ff", color="#3b82f6"];
+  enc [label="ffmpeg / xc_fanout remux\nдочерний процесс", fillcolor="#fff7ed", color="#f97316"];
+  ingest [label="Unix ingest → Publish → Hub", fillcolor="#eff6ff", color="#3b82f6"];
+  recon [label="PHP reconcile или агент\nGET /monitors/state\nGET /events", fillcolor="#f5f3ff", color="#8b5cf6"];
+  settings -> config [label="настройки", color="#64748b", style="dashed"];
+  config -> apply [label="следующий опрос", color="#64748b", style="dashed"];
+  sp -> ctl [label="готовая команда + policy", color="#64748b", style="dashed"];
+  apply -> ctl [label="accept supervise / tuning", color="#64748b", style="dashed"];
+  ctl -> sup [label="Spec", color="#64748b", style="dashed"];
+  sup -> enc [label="exec / restart", color="#64748b", style="dashed"];
+  enc -> ingest [label="MPEG-TS", color="#047857"];
+  ingest -> sup [label="счётчики здоровья", color="#64748b", style="dashed"];
+  sup -> recon [label="состояние / события", color="#64748b", style="dashed"];
+{rank=same;settings;sp;}
+}

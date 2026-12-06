@@ -48,8 +48,9 @@ and **reconnects with exponential backoff** on a break: the pause grows `1s → 
 (capped at 8 s), and resets on cancellation.
 
 On each attempt the `URLs` are tried in order, and for each one a **probe
-(`probe`)** is done — a GET request is opened (with `User-Agent`/`Cookie`/`Proxy`, TLS without
-certificate verification, **with no timeout** — the stream is long-lived) and the response's
+(`probe`)** is done — a GET request is opened (with `User-Agent`/`Cookie`/`Proxy`; upstream TLS
+verification follows `source_insecure`). Dial, TLS handshake and response headers have bounds;
+the live response body has no whole-request timeout, but its idle read is bounded. The response's
 `Content-Type` is inspected:
 
 - **`video/mp2t`** → the bytes are **streamed directly** (`ingest.Copy`), without ffmpeg — this is
@@ -88,8 +89,8 @@ stream**; natively it is a goroutine and a pipe. It also removes the process spa
 | HLS whose audio is a **separate rendition** (`EXT-X-MEDIA`), MPEG-TS on both sides | **native** — the variant and every rendition of its audio group are pulled side by side and joined into one programme ([`internal/media/ts/merge`](../../internal/media/ts/merge)) |
 | HLS whose audio is a separate rendition in **fMP4 or packed AAC** | ffmpeg |
 | HLS encrypted with **SAMPLE-AES** | ffmpeg |
-| RTMP / SRT / RTSP | ffmpeg |
-| anything it cannot positively identify | ffmpeg |
+| RTMP / SRT / RTSP as daemon pull URLs | **Not reached by this puller**: its HTTP probe rejects these schemes before FFmpeg fallback. A separate producer may still send TS through ingest. |
+| HTTP(S) source whose format native code cannot identify | ffmpeg fallback in `auto` mode |
 
 The four that moved from ffmpeg to native each cost a **process per channel**
 before: AES-128 and byte ranges needed only fetching differently, packed AAC
@@ -97,9 +98,12 @@ only framing ([`internal/media/ts/mux`](../../internal/media/ts/mux)), and fMP4 
 of its samples ([`internal/media/fmp4`](../../internal/media/fmp4)). What is left on the
 ffmpeg side needs a decoder or a demuxer, which is what ffmpeg is there for.
 
-Refusing loudly is the whole contract. Every refusal returns `ErrUnsupported` **before a single
-byte is published**, so the caller runs ffmpeg and an unsupported source degrades to exactly the
-pipeline it had before — never to garbage on the wire. That is also why a body whose
+The [HLS/fMP4 path diagram](11-diagrams.md#hls-with-fmp4cmaf-input) shows the init,
+fragments, remux and MPEG-TS outputs.
+
+Refusing loudly is the contract. A source may be rejected before publication or after a later
+segment reveals an unsupported format. In `auto` mode the puller then retries that source through
+FFmpeg; a mid-stream fallback can interrupt viewers. That is also why a body whose
 `Content-Type` is neither `mp2t` nor `mpegurl` must **prove** it is MPEG-TS (four consecutive sync
 bytes at 188-byte spacing) before it is accepted: IPTV upstreams routinely serve real TS as
 `application/octet-stream`, so the header alone is neither sufficient nor necessary, and an MP4 or
@@ -176,6 +180,8 @@ output, and push mode (data from the ingest socket).
 
 ## TS fan-out — `hub`
 
+![Hub: GOP ring, cursors and HLS](../assets/architecture/en/03-ring.png)
+
 [`Hub`](../../internal/fanout/hub/hub.go) is the point of distribution of a single stream to many viewers.
 One `Hub` per stream. Since **ADR 0004** ([`docs/adr/0004`](../adr/0004-ring-is-the-live-tail.md))
 the ring is the one byte store for the join history, the live tail **and** HLS: a viewer **follows
@@ -237,11 +243,14 @@ channel), its OS send buffer fills up, and the write system call blocks
 **forever** — neither the hub's dropping nor cancellation of the HTTP context interrupts a write that has
 already begun.
 
-The solution is in [`serveLive`](../../internal/fanout/server/server.go): each write to a viewer is
-capped by a **deadline** `write_timeout_sec` (default 15 s). A stalled write
-turns into an error, the deferred `detach`/`removeConn` fire, and `fanout_sync`
-can close the `lines_live` row. A healthy realtime viewer accumulates no more than ~1 s of
-lag per second, so the deadline fires only on truly dead connections.
+The solution is in [`serveLive`](../../internal/fanout/server/server.go): a whole `Follow` run,
+including its writes and `Flush`, shares **one absolute deadline** `write_timeout_sec`
+(default 15 s). `runBytes` sizes the run to roughly half a deadline of source data, clamped
+between 64 TS packets and 1 MiB, and remeasures every 5 s. It uses the ring's media time,
+or published bytes against wall time when the ring has no clock. 1 MiB caps one run,
+not the session. A live but slow reader can exceed the deadline too. Errors trigger
+`detach`/`removeConn`; independently, a reader whose cursor was pruned is dropped as
+`fell behind the ring`. Other viewers keep reading in either case.
 
 **The other half of the same problem** (fixed in 0.11.4): that deadline can only fire *while
 there are bytes to write*. When a stream goes **off-air** nothing is written at all, so nothing
@@ -252,10 +261,11 @@ viewer sat in the serve loop **forever**, holding its uuid in `/connections` as 
 
 So `serveLive` also bounds a viewer that receives **nothing**: after
 `viewer_idle_timeout_sec` (default 30 s) with no chunk delivered, the viewer is dropped and its
-cleanup runs, exactly as for a stalled write. It is polled on a coarse ticker (a quarter of the
-timeout) rather than a per-chunk timer reset, so the hot path stays a timestamp store. The default
-sits comfortably above a source blip — reconnect backoff tops out at 8 s plus an ffmpeg cold start
-— so a recovering source does not cost its viewers their connections; `0` disables the drop.
+cleanup runs, exactly as for a stalled write. The timer resets after each delivered run;
+its channel is checked while waiting for data at the live edge. A longer source outage
+can end a session even if the source subsequently recovers; `0` disables this drop.
+See [integration diagnostics](07-integration.md#early-live-ts-closure) for termination
+reasons and the panel's accounting delay.
 
 ---
 

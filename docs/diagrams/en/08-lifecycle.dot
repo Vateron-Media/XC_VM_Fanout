@@ -1,0 +1,17 @@
+digraph fanout {
+ graph [rankdir=TB,labelloc=t,label="Pull-stream lifecycle\nControl API: /streams"];
+ reg [label="Registered\ncfg exists; puller stopped",fillcolor="#eff6ff",color="#3b82f6"];
+ run [label="Running\nrefs / lastAccess / lastData",fillcolor="#ecfdf5",color="#10b981"];
+ retry [label="Source error\nrunning=true\nbackoff / retry",fillcolor="#fff7ed",color="#f97316"];
+ idle [label="No viewers or new touches\nrefs=0; lastAccess ages",fillcolor="#f8fafc",color="#94a3b8"];
+ stop [label="Reaper: idle ≥ grace_sec\nstop puller; flush ring\nregistration remains",fillcolor="#eff6ff",color="#3b82f6"];
+ gate [label="Idle gate, if the stream is still fed\nidle_buffer_grace_sec\nshrink the buffer",fillcolor="#f8fafc",color="#94a3b8"];
+ removed [label="DELETE /streams/id: any state\nremove registration\nclose connections / Hub",fillcolor="#fff1f2",color="#e11d48"];
+ reg -> run [label="attach / touch / probe / ensure"];
+ run -> retry [dir=both,label="error / new TS data"];
+ run -> idle [dir=both,label="viewer leaves / returns"];
+ idle -> stop [label="grace_sec"];
+ idle -> gate [label="buffer grace",style=dashed];
+ stop -> run [constraint=false,label="new request",style=dashed];
+ run -> removed [label="DELETE"];
+}

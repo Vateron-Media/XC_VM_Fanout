@@ -1,0 +1,20 @@
+digraph fanout {
+  graph [rankdir=TB, label=< <B>XC_VM: separate HLS playlist and segment paths</B><BR/><FONT POINT-SIZE="11">Classic nginx/PHP mode; not the serve-only front route</FONT> >, labelloc=t];
+  v1 [label="Viewer: playlist request", fillcolor="#ecfdf5", color="#10b981"];
+  live [label="XC_VM live.php\nauthorization", fillcolor="#f5f3ff", color="#8b5cf6"];
+  pl [label="fanout http.sock\n/hls/id/index.m3u8", fillcolor="#eff6ff", color="#3b82f6"];
+  token [label="PHP rewrites URIs\ntokenized playlist → viewer", fillcolor="#f5f3ff", color="#8b5cf6"];
+  v2 [label="Viewer: /hls/token\nrequest a new segment", fillcolor="#ecfdf5", color="#10b981"];
+  seg [label="XC_VM segment.php\ncheck token and IP", fillcolor="#f5f3ff", color="#8b5cf6"];
+  nx [label="nginx internal location\n/xc_fanout_hls/id_seq", fillcolor="#f8fafc", color="#94a3b8"];
+  data [label="fanout: /hls/id/seq.ts\nassemble segment from Hub", fillcolor="#eff6ff", color="#3b82f6"];
+  out [label="TS segment → nginx → viewer\nvideo bytes bypass PHP", fillcolor="#ecfdf5", color="#10b981"];
+  v1 -> live [label="HTTP", color="#64748b", style="dashed"];
+  live -> pl [label="fetch playlist", color="#64748b", style="dashed"];
+  pl -> token [label="m3u8 text", color="#047857"];
+  v2 -> seg [label="HTTP", color="#64748b", style="dashed"];
+  seg -> nx [label="X-Accel-Redirect", color="#64748b", style="dashed"];
+  nx -> data [label="proxy via http.sock", color="#64748b", style="dashed"];
+  data -> out [label="media data", color="#047857"];
+subgraph cluster_pl {label="Playlist";color="#c4b5fd";style="rounded";v1;live;pl;token;} subgraph cluster_seg {label="Segments";color="#93c5fd";style="rounded";v2;seg;nx;data;out;}
+}

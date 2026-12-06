@@ -1,0 +1,29 @@
+digraph fanout {
+  graph [rankdir=TB, label=< <B>Media path inside xc_fanout</B><BR/><FONT POINT-SIZE="11">Green: media · dashed: control · file/VOD uses a separate path</FONT> >, labelloc=t];
+  http [label="HTTP(S): TS / HLS", fillcolor="#fff7ed", color="#f97316"];
+  other [label="UDP / RTP / file", fillcolor="#fff7ed", color="#f97316"];
+  producer [label="External ffmpeg / remux\nXC_VM producer", fillcolor="#fff7ed", color="#f97316"];
+  probe [label="puller: HTTP probe", fillcolor="#eff6ff", color="#3b82f6"];
+  native [label="Direct TS / native remux", fillcolor="#eff6ff", color="#3b82f6"];
+  ff [label="FFmpeg fallback\non format refusal in auto", fillcolor="#f8fafc", color="#94a3b8"];
+  copy [label="ingest.Copy\n188-byte MPEG-TS packets", fillcolor="#eff6ff", color="#3b82f6"];
+  pub [label="server.Stream\ncfg / refs / lastAccess\nPublish: lastData + publishedBytes", fillcolor="#eff6ff", color="#3b82f6"];
+  hub [label="Hub + ts/join\none GOP ring + HLS index", fillcolor="#eff6ff", color="#3b82f6"];
+  live [label="GET /live/id\nJoin → Follow → writeRun", fillcolor="#ecfdf5", color="#10b981"];
+  hls [label="GET /hls/id/...\nplaylist / TS assembly / AES if keyed", fillcolor="#ecfdf5", color="#10b981"];
+  ctl [label="Control API\n/streams · /ingest · /monitor", fillcolor="#f5f3ff", color="#8b5cf6"];
+  http -> probe [label="source GET", color="#047857"];
+  probe -> native [label="recognized format", color="#047857"];
+  other -> native [label="no HTTP probe", color="#047857"];
+  probe -> ff [label="conversion needed", color="#047857"];
+  native -> ff [label="refusal in auto", color="#047857"];
+  producer -> copy [label="Unix ingest/id.sock", color="#047857"];
+  native -> copy [label="MPEG-TS", color="#047857"];
+  ff -> copy [label="stdout MPEG-TS", color="#047857"];
+  copy -> pub [label="publish(chunk)", color="#047857"];
+  pub -> hub [label="Update + wake", color="#047857"];
+  hub -> live [label="viewer cursor", color="#047857"];
+  hub -> hls [label="view over the same ring", color="#047857"];
+  ctl -> pub [label="configure cfg / ingest", color="#64748b", style="dashed"];
+subgraph cluster_stream {label="";color="#93c5fd";style="rounded";pub;hub;} {rank=same;http;other;producer;} {rank=same;live;hls;}
+}

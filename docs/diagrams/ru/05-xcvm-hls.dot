@@ -1,0 +1,20 @@
+digraph fanout {
+  graph [rankdir=TB, label=< <B>XC_VM: два пути HLS — плейлист и сегменты</B><BR/><FONT POINT-SIZE="11">Классический режим nginx/PHP; это не маршрут serve-only front</FONT> >, labelloc=t];
+  v1 [label="Зритель: запрос плейлиста", fillcolor="#ecfdf5", color="#10b981"];
+  live [label="XC_VM live.php\nавторизация", fillcolor="#f5f3ff", color="#8b5cf6"];
+  pl [label="fanout http.sock\n/hls/id/index.m3u8", fillcolor="#eff6ff", color="#3b82f6"];
+  token [label="PHP переписывает URI\nтокенизированный playlist → зрителю", fillcolor="#f5f3ff", color="#8b5cf6"];
+  v2 [label="Зритель: /hls/token\nзапрос нового сегмента", fillcolor="#ecfdf5", color="#10b981"];
+  seg [label="XC_VM segment.php\nпроверка токена и IP", fillcolor="#f5f3ff", color="#8b5cf6"];
+  nx [label="nginx internal location\n/xc_fanout_hls/id_seq", fillcolor="#f8fafc", color="#94a3b8"];
+  data [label="fanout: /hls/id/seq.ts\nсборка сегмента из Hub", fillcolor="#eff6ff", color="#3b82f6"];
+  out [label="TS-сегмент → nginx → зритель\nбез переноса видео через PHP", fillcolor="#ecfdf5", color="#10b981"];
+  v1 -> live [label="HTTP", color="#64748b", style="dashed"];
+  live -> pl [label="получить playlist", color="#64748b", style="dashed"];
+  pl -> token [label="текст m3u8", color="#047857"];
+  v2 -> seg [label="HTTP", color="#64748b", style="dashed"];
+  seg -> nx [label="X-Accel-Redirect", color="#64748b", style="dashed"];
+  nx -> data [label="proxy через http.sock", color="#64748b", style="dashed"];
+  data -> out [label="медиаданные", color="#047857"];
+subgraph cluster_pl {label="Playlist";color="#c4b5fd";style="rounded";v1;live;pl;token;} subgraph cluster_seg {label="Segments";color="#93c5fd";style="rounded";v2;seg;nx;data;out;}
+}

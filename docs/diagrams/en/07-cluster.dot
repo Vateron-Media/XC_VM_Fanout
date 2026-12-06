@@ -1,0 +1,21 @@
+digraph fanout {
+  graph [rankdir=TB, label=< <B>Serve-only LB: control and media</B><BR/><FONT POINT-SIZE="11">MAIN relay is a separate data-plane role, not the MAIN API; no promise of moving an open TCP session</FONT> >, labelloc=t];
+  main [label="XC_VM MAIN\nAPI, assignments, signed state", fillcolor="#f5f3ff", color="#8b5cf6"];
+  agent [label="LB xc_agent\nhello / heartbeat / streams\nverify signatures, lease", fillcolor="#f5f3ff", color="#8b5cf6"];
+  replica [label="replica/streams/*.json\nlocal assigned records", fillcolor="#f8fafc", color="#94a3b8"];
+  ctl [label="xc_fanout control.sock\n/streams · /ingest · /monitor", fillcolor="#eff6ff", color="#3b82f6"];
+  viewer [label="Viewer", fillcolor="#ecfdf5", color="#10b981"];
+  front [label="Go front\npublic HTTP/TLS", fillcolor="#eff6ff", color="#3b82f6"];
+  gw [label="gateway\ntoken + policy + admission", fillcolor="#eff6ff", color="#3b82f6"];
+  hub [label="client handler + Stream/Hub\nin-process serving", fillcolor="#eff6ff", color="#3b82f6"];
+  nginx [label="nginx/PHP backend\ntransition mode only", fillcolor="#f8fafc", color="#94a3b8"];
+  main -> agent [dir=both,style=dashed,label="API / events ↔ signed replies"];
+  agent -> replica [dir=both,style=dashed,label="verified records\nread / write"];
+  agent -> ctl [dir=both,style=dashed,label="PUT / DELETE\n/events and status"];
+  viewer -> front [dir=both,label="HTTP request ↔ response"];
+  front -> gw [dir=both,label="access / response"];
+  gw -> hub [dir=both,label="allowed request / bytes"];
+  gw -> nginx [label="PHP defer if configured", color="#64748b", style="dashed"];
+{rank=same;main;viewer;}  subgraph cluster_lb {label="LB";style="rounded";color="#93c5fd";agent;replica;ctl;front;gw;hub;nginx;}
+  ctl -> hub [style=dashed,label="cfg / sources"];
+}

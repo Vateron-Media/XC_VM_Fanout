@@ -1,0 +1,27 @@
+digraph fanout {
+  graph [rankdir=TB, label=< <B>Binaries, processes and packages</B><BR/><FONT POINT-SIZE="11">Code: 7d923493 · arrow labels define the relationship</FONT> >, labelloc=t];
+  f [label="xc_fanout", fillcolor="#eff6ff", color="#3b82f6"];
+  a [label="xc_agent", fillcolor="#f5f3ff", color="#8b5cf6"];
+  n [label="xc_node\nselects one role at startup", fillcolor="#f8fafc", color="#94a3b8"];
+  app [label="fanout/app\nflags, config, sockets, shutdown", fillcolor="#eff6ff", color="#3b82f6"];
+  agent [label="agent/app + runtime\nMAIN API, lease, replica, events", fillcolor="#f5f3ff", color="#8b5cf6"];
+  manager [label="server.Manager → Stream\nregistry, state, lifecycle", fillcolor="#eff6ff", color="#3b82f6"];
+  front [label="front + gateway\npublic HTTP/TLS, tokens", fillcolor="#eff6ff", color="#3b82f6"];
+  pull [label="puller + ingest\nfetch and feed MPEG-TS", fillcolor="#fff7ed", color="#f97316"];
+  hub [label="hub + media/ts/join\none GOP ring per Stream", fillcolor="#eff6ff", color="#3b82f6"];
+  sup [label="supervisor\nencoder launch and supervision", fillcolor="#eff6ff", color="#3b82f6"];
+  media [label="media + shared\nparsers, remux, small primitives", fillcolor="#f8fafc", color="#94a3b8"];
+  f -> app [label="entry", color="#64748b"];
+  a -> agent [label="entry", color="#64748b"];
+  n -> app [label="fanout role", color="#64748b"];
+  n -> agent [label="agent role", color="#64748b"];
+  app -> manager [label="creates", color="#64748b"];
+  app -> front [label="optional", color="#64748b"];
+  manager -> pull [label="source", color="#64748b"];
+  manager -> hub [label="stream data", color="#64748b"];
+  manager -> sup [label="supervision", color="#64748b"];
+  agent -> manager [label="local control.sock\nno runtime import", color="#64748b", style="dashed"];
+  pull -> media [label="uses", color="#64748b"];
+  hub -> media [label="uses", color="#64748b"];
+{rank=same; f; n; a;}
+}

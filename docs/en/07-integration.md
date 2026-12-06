@@ -9,20 +9,7 @@ binary-installation mechanism.
 
 ## Who talks to whom
 
-```
-                    ┌─────────────── PHP panel ─────────────────┐
-                    │  live.php (authorization, X-Accel)         │
-                    │  StreamProcess (source registration)       │
-                    │  console.php fanout_binary (installation)   │
-                    └───────────────┬───────────────────────────┘
-                                    │ control socket (-ctl)
-                                    │ PUT/GET/DELETE /streams,/ingest,/probe,/signal
-                                    ▼
-   viewer ──HTTP──► nginx ──X-Accel──► [ xc_fanout ] ──pulls/receives──► source
-                       ▲   client socket (-sock)        │
-                       │   /live, /hls                  │ GET /connections
-                       └──────────  fanout_sync ────────┘  (viewer reconciliation)
-```
+![fanout / XC_VM](../assets/architecture/en/04-xcvm-ts.png)
 
 ## nginx — carries the bytes out
 
@@ -49,6 +36,8 @@ socket itself (`FanoutClient::hlsPlaylist`), rewrites the relative `<seq>.ts` in
 authorized URLs (`HLSGenerator::tokenizeDaemonPlaylist`, adding `#EXT-X-KEY` when encryption is
 in play) and **serves** the result itself. The playlist is polled and small, so PHP is involved
 on every poll here — only the segments leave the byte path.
+
+![HLS: playlist and segments](../assets/architecture/en/05-xcvm-hls.png)
 
 ## The PHP panel — manages, but doesn't carry video
 
@@ -79,21 +68,47 @@ connection-uuid via `?c=<uuid>`. The `fanout_sync` daemon periodically reads
 `GET /connections` (the list of uuids of all active live-TS viewers across all streams) and
 **closes rows** whose uuid is no longer in that list. The daemon, for its part, reliably detects
 disconnects — including by dropping "stuck" viewers on `write_timeout_sec`
-(see [04](04-internals.md#guarding-against-stalled-viewers)).
+(see [04](04-internals.md#guarding-against-stalled-and-idle-viewers)).
 
-> **Closing is not instantaneous.** Between a viewer's actual departure and the closing of the
-> row, the following accumulates: up to `write_timeout_sec` (15 s) — until the daemon drops the
-> stuck connection and removes the uuid from `/connections`; + the `fanout_sync` reconciliation
-> interval (~10 s); and the row is not closed earlier than the connect-grace of `fanout_sync`
-> itself (~20 s from creation — protection against a race on connect). Net result: a "ghost"
-> after an unclean disconnect lives up to ~25–35 s, then the slot is freed. On a clean
-> connection close the daemon removes the uuid immediately, without waiting for
-> `write_timeout_sec`.
+> **Closing is not instantaneous.** In the reviewed XC_VM code a pass runs every 10 s,
+> and a row has a 20 s connect grace **from creation**. A pass closes it when both
+> conditions hold: grace has expired and the uuid is absent from `/connections`.
+> For example, a session ending after 3 s may leave its row until roughly age 20–30 s.
+> A clean close removes the uuid immediately; a stalled write first needs
+> `write_timeout_sec`. Reconciliation skips an unreachable daemon or database, so this
+> is not an unconditional cleanup deadline. Conditions were checked against
+> [`FanoutSyncCommand` at fa07065](https://github.com/Vateron-Media/XC_VM/blob/fa07065ebcdd83d8532bf95e4f26f13d682dac84/src/Cli/Commands/FanoutSyncCommand.php#L49).
 >
 > **On an off-air stream the bound is `viewer_idle_timeout_sec`** (30 s) instead of
 > `write_timeout_sec`: with nothing being written, the write deadline never arms. Before 0.11.4
 > there was no bound at all in that case and the ghost was permanent — see
 > [04, "Guarding against stalled and idle viewers"](04-internals.md#guarding-against-stalled-and-idle-viewers).
+
+## Early live-TS closure
+
+Response size alone does not identify a disconnect's cause. For example, the sizes in
+[#530](https://github.com/Vateron-Media/XC_VM/issues/530) match complete `Follow` run
+boundaries: `1048852 = 376 + 1048476`, `3145804 = 376 + 3 × 1048476`.
+Here 376 is two TS packets for PAT/PMT, and 1048476 is 1 MiB rounded down to 188 bytes.
+This explains the boundary for that header; it does not prove a session byte limit.
+
+1. Record the **running** daemon's version and configuration: the XC_VM version does
+   not determine the fanout version. The installed file answers
+   `/home/xc_vm/bin/xc_fanout/xc_fanout -version`; also check `/proc/PID/exe -version`
+   for the daemon PID launched with `-sock`, rather than a `remux` process.
+2. Enable `viewer` through the panel's `fanout_debug` setting, or a standalone daemon's
+   `debug_cats`. CLI flags and `XC_FANOUT_DEBUG` take priority. Repeat the request and
+   find `live detach` by stream ID and uuid in
+   `/home/xc_vm/bin/xc_fanout/xc_fanout.log` with the standard XC_VM launcher.
+3. Distinguish `write stalled past timeout`, `fell behind the ring`,
+   `no data for …`, `dropped by panel` and `client closed`: each requires different
+   action. nginx's one-hour timeout does not override the daemon's write deadline
+   or the ring's retention.
+4. Compare `curl --limit-rate` with the source's sustained bitrate: reading slower
+   than the source eventually exhausts history. Keep timing, size, curl exit code,
+   prebuffer, timeouts and `/connections` snapshots.
+
+
 
 ## Installing and updating the binary
 

@@ -1,0 +1,27 @@
+digraph fanout {
+  graph [rankdir=TB, label=< <B>Бинарники, процессы и пакеты</B><BR/><FONT POINT-SIZE="11">По коду: 7d923493 · подписи стрелок определяют смысл связи</FONT> >, labelloc=t];
+  f [label="xc_fanout", fillcolor="#eff6ff", color="#3b82f6"];
+  a [label="xc_agent", fillcolor="#f5f3ff", color="#8b5cf6"];
+  n [label="xc_node\nвыбирает одну роль при запуске", fillcolor="#f8fafc", color="#94a3b8"];
+  app [label="fanout/app\nфлаги, config, сокеты, shutdown", fillcolor="#eff6ff", color="#3b82f6"];
+  agent [label="agent/app + runtime\nMAIN API, lease, реплика, события", fillcolor="#f5f3ff", color="#8b5cf6"];
+  manager [label="server.Manager → Stream\nреестр, состояние, жизненный цикл", fillcolor="#eff6ff", color="#3b82f6"];
+  front [label="front + gateway\nпубличный HTTP/TLS, токены", fillcolor="#eff6ff", color="#3b82f6"];
+  pull [label="puller + ingest\nзахват и подача MPEG-TS", fillcolor="#fff7ed", color="#f97316"];
+  hub [label="hub + media/ts/join\nодно кольцо GOP на Stream", fillcolor="#eff6ff", color="#3b82f6"];
+  sup [label="supervisor\nзапуск и наблюдение энкодеров", fillcolor="#eff6ff", color="#3b82f6"];
+  media [label="media + shared\nпарсеры, remux, небольшие примитивы", fillcolor="#f8fafc", color="#94a3b8"];
+  f -> app [label="вход", color="#64748b"];
+  a -> agent [label="вход", color="#64748b"];
+  n -> app [label="роль fanout", color="#64748b"];
+  n -> agent [label="роль agent", color="#64748b"];
+  app -> manager [label="создаёт", color="#64748b"];
+  app -> front [label="опционально", color="#64748b"];
+  manager -> pull [label="источник", color="#64748b"];
+  manager -> hub [label="данные потока", color="#64748b"];
+  manager -> sup [label="супервизия", color="#64748b"];
+  agent -> manager [label="локальный control.sock\nбез импорта runtime", color="#64748b", style="dashed"];
+  pull -> media [label="использует", color="#64748b"];
+  hub -> media [label="использует", color="#64748b"];
+{rank=same; f; n; a;}
+}

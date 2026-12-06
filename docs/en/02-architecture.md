@@ -5,28 +5,7 @@
 
 ## Overview diagram
 
-```
-                     source (mp2t / HLS / any)
-                                │
-                    ┌───────────▼───────────┐
-                    │   puller  OR  ingest   │   (we pull OR it is pushed to us)
-                    └───────────┬───────────┘
-                                │  188-byte-aligned MPEG-TS chunks
-                         Stream.Publish(chunk)
-                                │
-                       ┌────────▼─────────┐
-                       │   Hub → tsjoin   │   the single per-stream buffer
-                       │  GOP ring + HLS  │   (HLS is a metadata view over the ring)
-                       │  segment index   │
-                       └────────┬─────────┘
-                          ┌─────┴─────┐
-              GET /live/<id>        GET /hls/<id>/index.m3u8
-              (video/mp2t)          GET /hls/<id>/<seq>.ts  (assembled from the ring)
-                         │                 │
-                     ┌───▼─────────────────▼───┐
-                     │      nginx (X-Accel)     │  → viewer
-                     └──────────────────────────┘
-```
+![fanout / XC_VM](../assets/architecture/en/02-media-path.png)
 
 ## Two HTTP surfaces on separate unix sockets
 
@@ -36,16 +15,18 @@ with `0660` permissions). The split is by purpose and trust:
 | Surface | Socket (flag) | Who talks to it | What it does |
 |---------|---------------|-----------------|--------------|
 | **Client** | `-sock` | nginx (viewers) | Serves video: live TS and HLS. |
-| **Control** | `-ctl` | PHP panel only | Registers streams, serves status, reconciliation. |
+| **Control** | `-ctl` | Local PHP panel and node agent | Registers streams, serves status, reconciliation. |
 
-The control surface is enabled only if the `-ctl` flag is set. A full reference of the
-addresses is in [03. Endpoints](03-endpoints.md).
+The control surface is enabled only if the `-ctl` flag is set. Route inventory and main
+contracts are in [03. Endpoints](03-endpoints.md).
 
 Why unix sockets rather than TCP ports: they are local to the machine, have file
 permissions (`0660`), are not visible from outside, and exchange with nginx/PHP on the same
 machine is faster.
 
 ## Internal parts (the `internal/…` packages)
+
+![Binaries, processes and internal components](../assets/architecture/en/01-components.png)
 
 | Package | File | Role |
 |---------|------|------|
@@ -58,7 +39,7 @@ machine is faster.
 | `ingest` | [ingest.go](../../internal/fanout/ingest/ingest.go) | Copying a TS stream into the publish callback in 188-byte-aligned chunks. |
 | `config` | [config.go](../../internal/fanout/config/config.go) | The panel↔daemon tuning bridge: a self-healing JSON file, polled and applied live. |
 | `defaults` | [defaults.go](../../internal/fanout/defaults/defaults.go) | The built-in operational tuning constants (the config-file seeds and other invariants). |
-| `cmd/xc_fanout` | [main.go](../../cmd/xc_fanout/main.go) | Entry point: flags, config load/poll, socket setup, graceful shutdown. |
+| `cmd/xc_fanout` | [main.go](../../cmd/xc_fanout/main.go) | Standalone binary wrapper. Flags, config load/poll, socket setup and shutdown live in [`internal/fanout/app`](../../internal/fanout/app/fanoutcmd.go). |
 
 ## Key entities
 
@@ -116,4 +97,4 @@ All data enters `Stream` through a single point — the `Publish` method.
   (see [05. Lifecycle](05-lifecycle.md)).
 - **The slow don't hold back the fast.** A viewer that can't keep up reading the data is
   dropped rather than blocking the stream.
-- **A static binary.** No dependencies — copy it and run.
+- **A static Go binary.** Native paths need no FFmpeg child; unsupported source formats and overlays require an external FFmpeg executable.

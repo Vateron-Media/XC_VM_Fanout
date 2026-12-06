@@ -1,0 +1,27 @@
+digraph fanout_fmp4 {
+  graph [rankdir=TB, label=< <B>Как fanout принимает HLS с fMP4</B><BR/><FONT POINT-SIZE="11">Схема кода: H.264 / AAC · зелёный — медиатракт · пунктир — параметры / отказ</FONT> >, labelloc=t];
+  source [label="HTTP(S)-источник\n.m3u8 + EXT-X-MAP init.mp4\nфрагменты .m4s", fillcolor="#fff7ed", color="#f97316"];
+  fetch [label="nativesrc: hlsPuller\nполучение плейлиста, init и сегментов", fillcolor="#eff6ff", color="#3b82f6"];
+  init [label="fmp4.ParseInit\nmoov / trak / avcC / esds\nтреки, timescale, SPS/PPS, AAC config", fillcolor="#f5f3ff", color="#8b5cf6"];
+  fragment [label="fmp4.ParseFragment\nmoof + mdat → сэмплы\nDTS / PTS / признак ключевого кадра", fillcolor="#eff6ff", color="#3b82f6"];
+  convert [label="hlsPuller.remuxFragment\nH.264: AVCC → Annex-B, SPS/PPS на ключевом кадре\nAAC: добавление ADTS · время → 90 кГц\nбез декодирования и перекодирования", fillcolor="#eff6ff", color="#3b82f6"];
+  mux [label="ts/mux\nPAT/PMT + video/audio PES\nпакеты MPEG-TS по 188 байт", fillcolor="#eff6ff", color="#3b82f6"];
+  ring [label="ingest.Copy → Stream.Publish\nHub + ts/join: общее кольцо MPEG-TS", fillcolor="#eff6ff", color="#3b82f6"];
+  live [label="GET /live/id\nнепрерывный MPEG-TS", fillcolor="#ecfdf5", color="#10b981"];
+  hls [label="GET /hls/id/index.m3u8\nсегменты seq.ts", fillcolor="#ecfdf5", color="#10b981"];
+  fallback [label="Неподдерживаемый вариант\nsource_backend=auto → FFmpeg → TS\nsource_backend=native → отказ", fillcolor="#f8fafc", color="#94a3b8"];
+  source -> fetch [label="HTTP(S)", color="#047857"];
+  fetch -> init [label="init.mp4", color="#047857"];
+  fetch -> fragment [label=".m4s", color="#047857"];
+  init -> fragment [label="описание треков", style=dashed, color="#8b5cf6"];
+  init -> convert [label="параметры кодеков", style=dashed, color="#8b5cf6"];
+  fragment -> convert [label="сэмплы и время", color="#047857"];
+  convert -> mux [color="#047857"];
+  mux -> ring [label="MPEG-TS", color="#047857"];
+  ring -> live [color="#047857"];
+  ring -> hls [color="#047857"];
+  fetch -> fallback [label="отказ формата на нативном пути", style=dashed, color="#64748b"];
+  fallback -> ring [label="stdout TS только в auto", color="#047857"];
+  subgraph cluster_native {label="Нативная обработка внутри xc_fanout";color="#93c5fd";style=rounded;fetch;init;fragment;convert;mux;{rank=same;init;fragment;}}
+  {rank=same;live;hls;}
+}

@@ -4,7 +4,7 @@
 > the **command-line flags** (placement, identity, debug — set once at launch), and a
 > **JSON config file** (the operator tuning — buffer sizes, timeouts, HLS — edited by the
 > panel and applied live, no restart). The entry point is
-> [`cmd/xc_fanout/main.go`](../../cmd/xc_fanout/main.go).
+> [`internal/fanout/app/fanoutcmd.go`](../../internal/fanout/app/fanoutcmd.go) (called by the [`cmd/xc_fanout` wrapper](../../cmd/xc_fanout/main.go)).
 
 Historically (≤ 0.10.0) the daemon had **no config file** and every knob was a launch flag.
 The problem: the panel never set those flags, so a value like the prebuffer depth or the HLS
@@ -13,7 +13,7 @@ JSON file the panel edits and the daemon polls; the flags that carried those kno
 (see [Migration from 0.10.0](#migration-from-0100) below).
 
 The dynamic part (which streams to serve) still arrives at runtime via the
-[control API](03-endpoints.md#control-surface--php-only).
+[control API](03-endpoints.md#control-surface-trusted-local-callers).
 
 ## Command-line flags
 
@@ -23,7 +23,7 @@ are fixed for the lifetime of the process.
 | Flag | Default | Purpose |
 |------|---------|---------|
 | `-sock` | `/home/xc_vm/bin/xc_fanout/sockets/http.sock` | Client unix socket (this is where nginx/viewers connect). |
-| `-ctl` | `""` (off) | Control unix socket (PHP only). Empty = no control API. |
+| `-ctl` | `""` (off) | Control Unix socket for the local PHP panel and node agent. Empty = no control API. |
 | `-ingestdir` | `<dir of -sock>/ingest` | Directory for per-stream push sockets (for ingest mode). |
 | `-config` | `/home/xc_vm/bin/xc_fanout/config.json` | Path to the operator-tuning JSON (see [The config file](#the-config-file)). Self-created with defaults if absent; missing keys backfilled; polled and applied live. Empty = disable the file (the built-in defaults are used). |
 | `-config-interval` | `60` | Seconds between config-file reloads. The file is re-read only when its mtime changes. |
@@ -106,16 +106,21 @@ never push the daemon into a pathological state.
 | `hls_target_sec` | `6` | `1…30` | Target HLS segment duration (seconds). Actual length floats (cut on keyframes). |
 | `hls_window` | `6` | `1…20` | How many HLS segments the playlist lists — a **display cap**, not a ring driver. |
 | `grace_sec` | `10` | `1…3600` | Idle-stop grace for control-managed streams: how long a source stays alive after the last viewer leaves (the reaper window). |
-| `write_timeout_sec` | `15` | `1…600` | Per-write deadline for a live-TS viewer before a stalled connection is dropped. |
+| `write_timeout_sec` | `15` | `1…600` | Absolute deadline for a `Follow` run: all its writes and `Flush` to a live-TS viewer. |
 | `chunk_bytes` | `12032` | `188…4 MiB` | Source read size for daemon-pulled streams (rounded down to a multiple of 188). |
 | `max_gop_bytes` | `10528000` | `1 MiB…256 MiB` | Cap on a single ring block. A source that gives no keyframe within this many bytes has a block **cut** here (see [Sources without keyframes](04-internals.md#sources-without-keyframes)). |
 | `source_insecure` | `true` | — | Skip upstream TLS verification when pulling HTTPS sources. `true` because the panel commonly pulls upstreams with self-signed / mismatched certs; set `false` to require valid certificates. |
 | `idle_buffer_grace_sec` | `30` | `0…3600` | No-viewer window before the ring collapses (`0` = the idle gate is off). See [The idle-buffer gate](#the-idle-buffer-gate). |
 | `idle_buffer_ratio` | `0.5` | `0.1…1` | Fraction of the buffer kept while a stream is unwatched. HLS is still cut from the reduced ring, so the channel stays openable. |
-| `viewer_idle_timeout_sec` | `30` | `0`, or `5…3600` | Drop a live-TS viewer that has received **nothing** for this long (`0` = never). This is what bounds a ghost on an off-air stream — `write_timeout_sec` can only fire while there are bytes to write. See [Guarding against stalled and idle viewers](04-internals.md#guarding-against-stalled-viewers). |
+| `viewer_idle_timeout_sec` | `30` | `0`, or `5…3600` | Drop a live-TS viewer that has received **nothing** for this long (`0` = never). This is what bounds a ghost on an off-air stream — `write_timeout_sec` can only fire while there are bytes to write. See [Guarding against stalled and idle viewers](04-internals.md#guarding-against-stalled-and-idle-viewers). |
 | `source_backend` | `auto` | `auto`, `ffmpeg`, `native` | How a **non-mp2t** source becomes MPEG-TS. The panel reads the same setting to choose what its supervised streams run. See [The source backend](#the-source-backend). Matched case-insensitively; an unknown value falls back to `auto`. |
 | `supervise` | `false` | `true`, `false` | Accept live streams the panel hands over for [encoder supervision](09-encoder-supervision.md). Written by the panel from its **Fanout Encoder Supervision** setting and applied live: turning it off stops new hand-overs (`PUT /monitor/<id>` answers `501`) but leaves streams already supervised running. |
+| `debug_cats` | `""` | comma-separated categories or `all` | Enable selected debug categories on config reload; a CLI or environment debug override takes precedence. See [Debug mode](#debug-mode). |
 | `mem_limit_mb` | `0` (auto) | `0…1 TiB` | Explicit ceiling (MiB) for the Go soft memory limit. `0` derives it from the cgroup limit, else a share of the box's RAM. See [The memory budget](#the-memory-budget). |
+
+`supervise=false` is the daemon's built-in default when no panel config is present. A
+configured XC_VM panel writes this key from `fanout_supervise`, whose panel setting is
+on by default; see the [supervision runbook](09-encoder-supervision.md).
 
 A minimal file the daemon writes on a fresh node:
 
@@ -134,7 +139,9 @@ A minimal file the daemon writes on a fresh node:
   "idle_buffer_ratio": 0.5,
   "viewer_idle_timeout_sec": 30,
   "mem_limit_mb": 0,
-  "source_backend": "auto"
+  "source_backend": "auto",
+  "supervise": false,
+  "debug_cats": ""
 }
 ```
 
@@ -185,10 +192,11 @@ imposes nothing on its own.
 - **`grace_sec`** — how "inertial" a source is. A larger value = the source lives longer after
   viewers leave (faster pickup when they return, but longer idle hang time). The reaper ticks
   every `grace/2`. See [05. Lifecycle](05-lifecycle.md).
-- **`write_timeout_sec`** — the threshold for dropping a "stalled" viewer. Lower = we clean up
-  dead connections faster, but with a higher risk of hitting a slow-but-alive one. 15 s has
-  headroom, since a healthy realtime viewer accumulates ≤ 1 s of lag per second. See
-  [04, "Guarding against stalled viewers"](04-internals.md#guarding-against-stalled-viewers).
+- **`write_timeout_sec`** — time to deliver one `Follow` run, including `Flush`.
+  Run size depends on the source's rate; the deadline can also drop a live reader
+  that cannot drain it in time. A lower value clears stalled writes faster but
+  leaves less headroom for bursts and slow reading. See
+  [04, "Guarding against stalled and idle viewers"](04-internals.md#guarding-against-stalled-and-idle-viewers).
 - **`viewer_idle_timeout_sec`** — the threshold for dropping an **idle** viewer, i.e. one being
   sent nothing at all. `write_timeout_sec` covers a viewer that will not *read*; this covers a
   stream that has nothing to *write*. Must stay comfortably above a source blip (reconnect backoff
@@ -338,7 +346,7 @@ Debug mode narrates every interesting event, each line tagged `[dbg <category>]`
 | `stream` | Stream created; puller starting/stopping (with the current viewer refcount). |
 | `puller` | Source pull start, each probe's HTTP status and content-type, which URL was chosen and **how** (direct mpegts / native / ffmpeg, and whether ffmpeg was pinned or a fallback), probe failures, clean source ends, reconnect backoff, and stop. |
 | `monitor` | Encoder supervision: handover, start/restart with the pid, health verdicts, source switches, adoption of a survivor — plus, on each `-debug-stats` tick, one line per supervised stream reporting its producer (`cmd` / `fallback` / `adopted`), uptime, and the watchdog's own `tick_age` with what it last measured against which armed thresholds. A stale `tick_age` means the watch loop is stuck, which a silent healthy node looks exactly like otherwise. |
-| `viewer` | Live-TS attach, and a single detach line per viewer with the **cause** — client closed, dropped as too slow (hub buffer full), or write stalled past `write_timeout_sec` — plus session duration and KB delivered. |
+| `viewer` | Live-TS attach, and a single detach line per viewer with the **cause** — client closed, cursor pruned from the ring, write exceeded `write_timeout_sec`, source idle or panel kick — plus session duration and KB delivered. |
 | `hls` | Segments served (seq + size), and anomalies: playlist requested while still warming up / off-air, or a segment that rolled out of the window. |
 | `ingest` | Push-fed listener up, producer connect/disconnect. |
 | `ctl` | Control-API actions: register/unregister, probe prewarm and its result. |

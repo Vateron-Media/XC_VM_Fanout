@@ -5,10 +5,10 @@
 
 ## Requirements
 
-- **Go ≥ 1.21** (module `github.com/Vateron-Media/XC_VM_Fanout`, see `go.mod`).
+- **Go ≥ 1.23** (root module `github.com/Vateron-Media/XC_VM_Fanout`, see `go.mod`).
 - There are no external C dependencies: the build runs with `CGO_ENABLED=0` → a **static binary**
   that works on any Linux distribution.
-- To run (not build) on non-mp2t sources you need `ffmpeg` on the target machine.
+- Native HLS/UDP/RTP paths need no FFmpeg child. Install FFmpeg for unsupported sources, an explicitly selected FFmpeg backend, or the message overlay.
 
 ## Development
 
@@ -28,8 +28,8 @@ go test -cover ./...                # per-package statement coverage
 go test -v ./internal/fanout/server -run TestOverlay   # one package / one test, verbose
 ```
 
-The suite is fast (seconds) and needs no network, no sockets set up by hand, and no
-running daemon — each test wires up exactly what it needs in-process.
+Most tests need no external service or manually configured sockets. Some use local loopback
+listeners and therefore need permission to create sockets. Each test starts its own fixtures.
 
 ### What each package tests
 
@@ -70,9 +70,10 @@ captures the log writer (see `internal/fanout/dlog/*_test.go` for the pattern).
 
 Beyond the unit tests, [`test/`](../../test/) is a self-contained **end-to-end bench** (a separate
 Go module, so it never affects `go test ./...` at the root): a fake live origin server plus the real
-daemon wired together under Docker Compose, covering every operational mode — direct pull, HLS remux,
+daemon wired together under Docker Compose, covering selected modes — direct pull, HLS remux,
 failover, off-air, push/ingest, encrypted HLS, grace reaping, rate telemetry, stalled-viewer
-eviction and teardown. See [`test/README.md`](../../test/README.md) for how to run it.
+eviction and teardown. See [`test/README.md`](../../test/README.md) for that suite and
+[13. Local media test bench](13-testing.md) for the local synthetic stream catalog and repeatable runs.
 
 ## Cutting a release
 
@@ -97,7 +98,7 @@ What `release.sh` does:
 
 1. takes the version from its argument or from `VERSION` (`VERSION="${1:-$(cat VERSION)}"`);
 2. runs `go test ./...`;
-3. builds static binaries for the target architectures into `dist/xc_fanout-linux-*`;
+3. builds static `xc_fanout`, `xc_agent`, and `xc_node` binaries for each target architecture;
 4. computes the checksums `dist/SHA256SUMS`.
 
 The version is stamped into the binary at build time via `-ldflags "-X main.version=…"`, so
@@ -112,8 +113,14 @@ Pushing a tag of the form `[0-9]*` (the value from `VERSION`) triggers the workf
 1. checkout of the full history with tags (`fetch-depth: 0`), install Go 1.21;
 2. `./release.sh "${GITHUB_REF_NAME}"` — rebuild of binaries and checksums;
 3. changelog generation — the commits between the previous and current tag are collected into the release body;
-4. publish the assets (`dist/xc_fanout-linux-*` and `dist/SHA256SUMS`) to a **GitHub Release**
+4. publish the three binary families and `dist/SHA256SUMS` to a **GitHub Release**
    via `softprops/action-gh-release`, with that changelog as the description.
+
+Current workflow mismatch: the checked-in CI and release workflows still install Go 1.21,
+although the root module requires Go 1.23. The CI interop job also names the old
+`internal/clusteragent` package, now `internal/agent/runtime`. Go may download a newer toolchain
+automatically, but the pinned version does not match the project requirement; the interop job's
+package path is definitely invalid. The local media bench is not run in workflows.
 
 ### Changelog
 

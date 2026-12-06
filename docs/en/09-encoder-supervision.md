@@ -22,8 +22,10 @@ Design and rationale: [`docs/adr/0002-monitor-in-daemon.md`](../adr/0002-monitor
 | Every database write | **PHP** |
 | Delay streams | **PHP** (unchanged, excluded from supervision) |
 
-The daemon **never composes a command**. It runs the one the panel hands it, over the
-PHP-only control socket. That is the security boundary for the whole feature.
+The daemon **never composes a command**. It runs the one the panel hands it over
+the control Unix socket, which is also used by the local node agent. Access to
+this socket must be limited to trusted local processes: a caller with access can
+submit a supervised command.
 
 The daemon has **no database access** and cannot get one — XC_VM's credentials live inside
 its compiled C extension. This is why the split falls where it does, and why events reach

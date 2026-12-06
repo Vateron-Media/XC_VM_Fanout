@@ -1,0 +1,22 @@
+digraph fanout {
+ graph [rankdir=TB,labelloc=t,label="Общее кольцо GOP и независимые курсоры"];
+ publish [label="Hub.Publish\nUpdate под Hub.mu",fillcolor="#fff7ed",color="#f97316"];
+ join [label="Hub.Join\nPAT/PMT + начальный курсор",fillcolor="#f5f3ff",color="#8b5cf6"];
+ ring [shape=plain,style="",label=<<TABLE BORDER="1" CELLBORDER="1" CELLSPACING="0" CELLPADDING="12" COLOR="#3b82f6"><TR><TD COLSPAN="3" BGCOLOR="#eff6ff"><B>Hub / tsjoin</B></TD></TR><TR>
+ <TD PORT="old">GOP k<BR/>старейший</TD>
+ <TD PORT="cur">GOP k+1<BR/>prebuffer</TD>
+ <TD PORT="live">GOP k+2<BR/>живой край</TD></TR><TR><TD COLSPAN="3">Время: старые данные → новые</TD></TR></TABLE>>];
+ follow [label="Hub.Follow(cursor)\nсрезы + pin + следующий курсор",fillcolor="#eff6ff",color="#3b82f6"];
+ hls [label="HLS: индекс GOP-диапазонов\nплейлист / сборка сегмента",fillcolor="#ecfdf5",color="#10b981"];
+ write [label="writeRun вне Hub.mu\ndeadline → Release pin",fillcolor="#ecfdf5",color="#10b981"];
+ wait [label="Живой край: ждать wake\nPublish будит читателя",fillcolor="#f8fafc",color="#94a3b8"];
+ drop [label="Курсор уже вне кольца\nотключить этого зрителя",fillcolor="#fff1f2",color="#e11d48"];
+ publish -> ring:live [label="новые TS-пакеты",color="#047857"];
+ join -> ring:cur [label="выбор стартового GOP",style=dashed];
+ ring:cur -> follow [label="читать общее кольцо",color="#047857"];
+ ring:old -> hls [label="те же GOP, не второе кольцо",style=dashed];
+ follow -> write [label="parts",color="#047857"];
+ follow -> wait [label="atEnd=true"];
+ follow -> drop [label="behind=true"];
+ {rank=same;publish;join;} {rank=same;follow;hls;} {rank=same;write;wait;drop;}
+}

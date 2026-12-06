@@ -1,0 +1,17 @@
+digraph fanout {
+ graph [rankdir=TB,labelloc=t,label="Жизненный цикл pull-потока\nControl API: /streams"];
+ reg [label="Зарегистрирован\ncfg есть; puller остановлен",fillcolor="#eff6ff",color="#3b82f6"];
+ run [label="Работает\nrefs / lastAccess / lastData",fillcolor="#ecfdf5",color="#10b981"];
+ retry [label="Ошибка источника\nrunning=true\nbackoff / retry",fillcolor="#fff7ed",color="#f97316"];
+ idle [label="Нет зрителей и новых touch\nrefs=0; lastAccess стареет",fillcolor="#f8fafc",color="#94a3b8"];
+ stop [label="Reaper: idle ≥ grace_sec\nстоп puller; очистка ring\nрегистрация остаётся",fillcolor="#eff6ff",color="#3b82f6"];
+ gate [label="Idle gate, если поток ещё питается\nidle_buffer_grace_sec\nуменьшить буфер",fillcolor="#f8fafc",color="#94a3b8"];
+ removed [label="DELETE /streams/id: любое состояние\nудалить регистрацию\nзакрыть соединения / Hub",fillcolor="#fff1f2",color="#e11d48"];
+ reg -> run [label="attach / touch / probe / ensure"];
+ run -> retry [dir=both,label="ошибка / новые TS-данные"];
+ run -> idle [dir=both,label="уход / возврат зрителя"];
+ idle -> stop [label="grace_sec"];
+ idle -> gate [label="buffer grace",style=dashed];
+ stop -> run [constraint=false,label="новый запрос",style=dashed];
+ run -> removed [label="DELETE"];
+}

@@ -115,17 +115,7 @@ endpoint — [03, `/probe`](03-endpoints.md#get-probeidwaitms--off-air-прог�
 
 ## Полный сценарий (pull-поток, шаг за шагом)
 
-```
-1. PHP: PUT /streams/<id> {urls:[…]}      → конфиг зарегистрирован, puller ещё не работает
-2. Зритель: GET /live/<id>                → attach(): refs=1, puller стартует
-3. puller: probe → mp2t напрямую / ffmpeg → Publish(chunk) → Hub (единое кольцо; HLS выведен)
-4. Ещё зрители: GET /live / GET /hls/…     → refs растёт / lastAccess двигается
-5. Зрители уходят                          → detach(): refs падает; HLS двигает lastAccess
-6a. нет зрителя/касаний ≥ idle_buffer_grace → рипер: кольцо сжато до idle-доли
-6b. refs=0 и тишина ≥ grace                → рипер: puller остановлен
-7. Новый зритель                           → puller снова стартует (шаг 2)
-8. PHP: DELETE /streams/<id>               → конфиг сброшен, puller остановлен, поток удалён
-```
+![Pull stream lifecycle](../assets/architecture/ru/08-lifecycle.png)
 
 ## Завершение работы демона
 

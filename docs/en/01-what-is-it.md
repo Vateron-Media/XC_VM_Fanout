@@ -9,8 +9,9 @@
 **XC_VM** IPTV panel system and is responsible for one narrow but heavily loaded area:
 delivering **live video** (TV channels, live streams) from the source to the viewers.
 
-The daemon compiles into **a single static binary** with no external dependencies
-(`CGO_ENABLED=0`) — you can simply copy it onto any Linux server and run it.
+The daemon compiles into **a single static Go binary** (`CGO_ENABLED=0`). Native
+media paths need no FFmpeg child; unsupported source formats and text overlays
+require an installed FFmpeg executable.
 
 ## What problem it solves
 
@@ -60,17 +61,15 @@ The daemon serves live video in two formats simultaneously:
 
 ## Where it sits in the big picture
 
-```
-external source → [ xc_fanout ] → nginx → viewers (many)
-                       ▲
-                       │ control commands (channel registration, status)
-                     XC_VM PHP panel
-```
+This is the classic nginx/PHP deployment. The optional [Go front and node-agent
+roles](10-cluster-roles.md) change the public request path.
 
-- **On the left** — the video source (the TV channel URL).
-- **In the center** — this daemon: pulls the source once, distributes it to many.
-- **On the right** — nginx, which serves the bytes to the viewers.
-- **At the bottom** — the PHP panel, which only *controls* the daemon but does not carry video itself.
+![fanout / XC_VM](../assets/architecture/en/04-xcvm-ts.png)
+
+- **The source** supplies the channel's video.
+- **The daemon** pulls once and distributes it to many viewers.
+- **nginx** carries bytes to the viewer after the internal redirect.
+- **The PHP panel** authorizes and controls the daemon; media travels through nginx.
 
 ## Historical note
 
