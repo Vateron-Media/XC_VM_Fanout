@@ -315,6 +315,9 @@ XC_VM's root signals cron writes this file from the installed validated FFmpeg b
 The client command may select only an exact listed path; matching an untrusted path by basename is
 not allowed. Changes take effect after a daemon restart.
 
+The same allowlist applies to the `ffmpeg` field of source registrations. An omitted value uses
+the daemon's configured encoder; an unlisted caller-supplied path is refused.
+
 ## Structured module drivers
 
 Module drivers are disabled unless `-driver-config` names a trusted allowlist (default:
@@ -332,6 +335,38 @@ rejected before supervision starts. Changes to the allowlist take effect after a
 Agent/Fanout self-heal remains fail-closed until the XCSEC-5 signed-manifest format and the
 root-owned public-key path are available on the epic branch. A release-provided `SHA256SUMS` file
 alone is not accepted as authenticity proof.
+
+## Runtime limits
+
+Sources managed by Go, including the pinned FFmpeg backend and automatic FFmpeg fallback,
+fetch HTTP(S) resources through Go's TLS, redirect, destination and credential-scope checks.
+HLS and DASH references are mapped through a bounded local fetch service; the converter receives
+neither provider headers nor proxy credentials. Explicit operator monitor commands and approved
+module drivers retain their separate trusted-pipeline contract.
+
+The control socket is owner-only (`0600`): Unix permissions authenticate access by the daemon's
+user or root. Existing socket-directory permissions are preserved. Encoder, fallback and probe
+commands are checked before a hand-over replaces a running stream; an unsupported command is
+refused so the panel can retain its PHP monitor.
+
+Native readers apply these per-stream parsing and output budgets:
+
+| Resource | Limit |
+|---|---|
+| HLS manifest / fMP4 init | 4 MiB each |
+| Manifest references | 65,536 entries and 16 MiB of resolved URIs |
+| fMP4 fragment / HLS muxed output | 64 MiB each |
+| fMP4 samples / AAC frames | 65,536 per segment |
+| fMP4 init tracks / descriptor depth | 16 / 32 |
+| MP4 boxes / video NAL units | 65,536 per box level / access unit |
+| Video access unit | 16 MiB |
+| TS unit / merge output batch | 4 MiB; 8 units queued per input |
+| Cached AES keys / proxy transports | 64 each; key URIs over 4 KiB are fetched without caching |
+| Proxy CONNECT response headers | 1 MiB by default |
+| FFmpeg fetch service | 64 origins, 8 concurrent fetches, 4 MiB manifest input / 8 MiB rewritten output |
+
+Exceeding a budget returns an error for the affected stream. Reader-worker failures close that
+stream's pipe without terminating the daemon.
 
 ## Migration from 0.10.0
 

@@ -19,6 +19,10 @@ import "fmt"
 // what every encoder writes in front of a parameter set.
 var startCode = []byte{0x00, 0x00, 0x00, 0x01}
 
+// One access unit is a frame, not a whole segment; bound both expansion and work.
+const maxAccessUnitBytes = 16 << 20
+const maxNALUnits = 1 << 16
+
 // AnnexB converts one video sample from AVCC to Annex-B, appending to dst.
 //
 // On a random-access point the track's SPS and PPS go in front: fMP4 states
@@ -37,28 +41,46 @@ func AnnexBFromAVCC(dst, data []byte, t *Track, sync bool) ([]byte, error) {
 	if t.NALULengthSize < 1 || t.NALULengthSize > 4 {
 		return dst, fmt.Errorf("%w: NAL length size %d", ErrFormat, t.NALULengthSize)
 	}
+	appendUnit := func(nal []byte) bool {
+		if len(nal) > maxAccessUnitBytes-len(dst)-len(startCode) {
+			return false
+		}
+		dst = append(append(dst, startCode...), nal...)
+		return true
+	}
 	if sync {
 		for _, sps := range t.SPS {
-			dst = append(append(dst, startCode...), sps...)
+			if !appendUnit(sps) {
+				return dst, fmt.Errorf("%w: access unit exceeds 16 MiB", ErrFormat)
+			}
 		}
 		for _, pps := range t.PPS {
-			dst = append(append(dst, startCode...), pps...)
+			if !appendUnit(pps) {
+				return dst, fmt.Errorf("%w: access unit exceeds 16 MiB", ErrFormat)
+			}
 		}
 	}
+	units := 0
 	for off := 0; off < len(data); {
+		if units >= maxNALUnits {
+			return dst, fmt.Errorf("%w: too many NAL units", ErrFormat)
+		}
+		units++
 		if off+t.NALULengthSize > len(data) {
 			return dst, fmt.Errorf("%w: sample ends inside a NAL length prefix", ErrFormat)
 		}
-		n := 0
+		n := uint32(0)
 		for i := 0; i < t.NALULengthSize; i++ {
-			n = n<<8 | int(data[off+i])
+			n = n<<8 | uint32(data[off+i])
 		}
 		off += t.NALULengthSize
-		if n < 0 || off+n > len(data) {
+		if n == 0 || uint64(n) > uint64(len(data)-off) {
 			return dst, fmt.Errorf("%w: NAL of %d bytes runs past the sample", ErrFormat, n)
 		}
-		dst = append(append(dst, startCode...), data[off:off+n]...)
-		off += n
+		if !appendUnit(data[off : off+int(n)]) {
+			return dst, fmt.Errorf("%w: access unit exceeds 16 MiB", ErrFormat)
+		}
+		off += int(n)
 	}
 	return dst, nil
 }

@@ -5,6 +5,7 @@
 package nativesrc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -16,6 +17,81 @@ import (
 	"testing"
 	"time"
 )
+
+func TestAdoptHTTPKeepsCredentialsScopedBeforeRedirect(t *testing.T) {
+	for _, crossHost := range []bool{false, true} {
+		name := "same origin"
+		if crossHost {
+			name = "different origin"
+		}
+		t.Run(name, func(t *testing.T) {
+			body := tsSegment(0)
+			requests := make(chan *http.Request, 8)
+			destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.Clone(r.Context())
+				switch r.URL.Path {
+				case "/start":
+					http.Redirect(w, r, "/index.m3u8", http.StatusFound)
+				case "/index.m3u8":
+					w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+					_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\na.ts\n#EXT-X-ENDLIST\n")
+				case "/a.ts":
+					w.Header().Set("Content-Type", "video/mp2t")
+					_, _ = w.Write(body)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer destination.Close()
+			initialURL := destination.URL + "/start"
+			if crossHost {
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, destination.URL+"/index.m3u8", http.StatusFound)
+				}))
+				defer origin.Close()
+				initialURL = origin.URL + "/start"
+			}
+			opt := Options{UserAgent: "fanout-test", Cookie: "sid=SECRET", Headers: []string{"X-Provider-Token: TOKEN"}}
+			req := mustReq(t, initialURL)
+			opt.apply(req)
+			client := newStreamClient(opt)
+			defer client.CloseIdleConnections()
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc, err := AdoptHTTP(context.Background(), resp, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rc.Close()
+			got, err := io.ReadAll(rc)
+			if err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("adopted source: got %d bytes, err %v", len(got), err)
+			}
+			close(requests)
+			segmentSeen := false
+			for r := range requests {
+				if r.URL.Path == "/a.ts" {
+					segmentSeen = true
+				}
+				cookie, token := "sid=SECRET", "TOKEN"
+				if crossHost {
+					cookie, token = "", ""
+				}
+				if r.Header.Get("Cookie") != cookie || r.Header.Get("X-Provider-Token") != token {
+					t.Errorf("credentials on %s: Cookie=%q, token=%q", r.URL.Path, r.Header.Get("Cookie"), r.Header.Get("X-Provider-Token"))
+				}
+				if r.Header.Get("User-Agent") != opt.UserAgent {
+					t.Errorf("User-Agent on %s was lost", r.URL.Path)
+				}
+			}
+			if !segmentSeen {
+				t.Fatal("adopted HLS never fetched its segment")
+			}
+		})
+	}
+}
 
 // TestAdoptHTTPReusesTheOpenResponse: the puller GETs every source URL to read
 // its content-type, and used to throw that response away so this package could

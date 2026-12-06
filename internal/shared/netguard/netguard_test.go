@@ -239,7 +239,7 @@ func TestSocksProxyPinsIPAndPreservesHostAndSNI(t *testing.T) {
 		t.Fatalf("pinned URL host %q and Host %q", pinned.URL.Host, pinned.Host)
 	}
 	guard := &Transport{}
-	transport := guard.socksTransport(&http.Transport{}, key, req.URL.Hostname())
+	transport := guard.socksTransport(&http.Transport{}, &url.URL{Scheme: "socks5", Host: "proxy.example:1080"}, key, req.URL.Hostname())
 	if transport.TLSClientConfig.ServerName != "provider.example" {
 		t.Fatalf("TLS ServerName = %q", transport.TLSClientConfig.ServerName)
 	}
@@ -285,8 +285,24 @@ func TestSocksRoundTripRestoresOriginalRequestURL(t *testing.T) {
 		}
 	}()
 	proxyURL, _ := url.Parse("socks5://" + listener.Addr().String())
+	var selectedHosts []string
+	dialer := &net.Dialer{}
 	guard := &Transport{
-		Base:         &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Base: &http.Transport{
+			Proxy: func(r *http.Request) (*url.URL, error) {
+				selectedHosts = append(selectedHosts, r.URL.Host)
+				if r.URL.Hostname() == "provider.example" {
+					return proxyURL, nil
+				}
+				return nil, nil
+			},
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				if address != listener.Addr().String() {
+					return nil, fmt.Errorf("unexpected direct dial to %s", address)
+				}
+				return dialer.DialContext(ctx, network, address)
+			},
+		},
 		BlockPrivate: true,
 		lookupIP: func(context.Context, string) ([]net.IP, error) {
 			return []net.IP{net.ParseIP("8.8.8.8")}, nil
@@ -297,6 +313,9 @@ func TestSocksRoundTripRestoresOriginalRequestURL(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
+	if len(selectedHosts) != 1 || selectedHosts[0] != "provider.example" {
+		t.Fatalf("proxy selector hosts = %v", selectedHosts)
+	}
 	if got := <-target; got != "8.8.8.8" {
 		t.Fatalf("SOCKS target = %q", got)
 	}
@@ -335,5 +354,109 @@ func TestHTTPSProxyHandshakeIsBounded(t *testing.T) {
 	}
 	if time.Since(started) > 500*time.Millisecond {
 		t.Fatal("HTTPS proxy handshake ignored its timeout")
+	}
+}
+
+func TestProxyConnectResponseHeadersAreBounded(t *testing.T) {
+	for _, oversized := range []bool{false, true} {
+		name := "buffered tunnel bytes survive"
+		if oversized {
+			name = "oversized headers refused"
+		}
+		t.Run(name, func(t *testing.T) {
+			const limit = 80
+			payload := strings.Repeat("tunnel data", 20)
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				padding := ""
+				if oversized {
+					padding = strings.Repeat("x", limit)
+				}
+				_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 Connection Established\r\nX-Padding: %s\r\n\r\n%s", padding, payload)
+			}))
+			defer proxy.Close()
+			proxyURL, _ := url.Parse(proxy.URL)
+			base := &http.Transport{MaxResponseHeaderBytes: limit, ResponseHeaderTimeout: time.Second}
+			conn, err := proxyTunnelDial(base, proxyURL, "8.8.8.8:443")(context.Background(), "tcp", "unused")
+			if oversized {
+				if err == nil {
+					conn.Close()
+					t.Fatal("oversized proxy CONNECT headers accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			got, err := io.ReadAll(conn)
+			if err != nil || string(got) != payload {
+				t.Fatalf("tunnel bytes = %q, err %v", got, err)
+			}
+		})
+	}
+}
+
+func TestProxyTransportCacheIsBounded(t *testing.T) {
+	for _, kind := range []string{"socks", "forward", "connect"} {
+		t.Run(kind, func(t *testing.T) {
+			guard := &Transport{}
+			defer guard.CloseIdleConnections()
+			base := &http.Transport{}
+			for i := 0; i < 129; i++ {
+				key := fmt.Sprint(i)
+				proxy := &url.URL{Scheme: "http", Host: "proxy-" + key + ".example:8080"}
+				switch kind {
+				case "socks":
+					proxy.Scheme = "socks5"
+					guard.socksTransport(base, proxy, key, "provider.example")
+				case "forward":
+					guard.forwardProxyTransport(base, proxy)
+				case "connect":
+					if _, err := guard.proxyTransport(base, key, proxy, "8.8.8.8:443"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if len(guard.proxyTransports) > 64 {
+					t.Fatalf("cached %d proxy transports", len(guard.proxyTransports))
+				}
+			}
+		})
+	}
+}
+
+func TestProxyCacheEvictionKeepsActiveResponse(t *testing.T) {
+	release := make(chan struct{})
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "first")
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = io.WriteString(w, "last")
+	}))
+	defer proxy.Close()
+	defer close(release)
+	proxyURL, _ := url.Parse(proxy.URL)
+	guard := &Transport{}
+	defer guard.CloseIdleConnections()
+	base := &http.Transport{}
+	client := &http.Client{Transport: guard.forwardProxyTransport(base, proxyURL)}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get("http://provider.example/live.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	for i := 0; i < 64; i++ {
+		guard.forwardProxyTransport(base, &url.URL{Scheme: "http", Host: fmt.Sprintf("proxy-%d.example:8080", i)})
+	}
+	release <- struct{}{}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != "firstlast" {
+		t.Fatalf("active response after eviction = %q, err %v", body, err)
 	}
 }

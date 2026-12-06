@@ -48,10 +48,10 @@ const (
 
 	// queueUnits is how many frames of one input wait for the merge. A full
 	// queue stops that input's reader, and through its pipe the pull behind it.
-	queueUnits = 512
+	queueUnits = 8
 
-	// maxUnitBytes ends a run of packets no video frame has opened (a stream
-	// whose PMT names no video): it is passed through as it came.
+	// Bound every timestamped frame and merge batch; untimestamped video is
+	// passed through in chunks. Eight queued frames cap each input at 32 MiB.
 	maxUnitBytes = 4 << 20
 
 	// farApart is where two timestamps stop being on one timeline (90 kHz).
@@ -124,6 +124,12 @@ func (in *input) ended() error {
 	return in.err
 }
 
+func (in *input) recoverInput() {
+	if recover() != nil {
+		in.end(errors.New("tsmerge: input parser panic"))
+	}
+}
+
 // send hands a unit to the merge; false once the merge has been closed.
 func (in *input) send(u unit) bool {
 	select {
@@ -156,6 +162,7 @@ func next(r io.Reader, pkt []byte) error {
 // scanVideo cuts the video stream into frames. Every packet is kept in its
 // place but the PMT's, whose position is noted instead.
 func (in *input) scanVideo() {
+	defer in.recoverInput()
 	var (
 		pkt      [pktSize]byte
 		pmtPID   uint16
@@ -193,6 +200,10 @@ func (in *input) scanVideo() {
 				if m, ok := tspes.ParsePMTSection(sec); ok {
 					videoPID = m.VideoPID
 				}
+				if len(cur.pmtAt) >= maxUnitBytes/pktSize {
+					in.end(errors.New("tsmerge: unit exceeds table budget"))
+					return
+				}
 				cur.pmtAt = append(cur.pmtAt, len(cur.pkts))
 			}
 			continue
@@ -202,7 +213,11 @@ func (in *input) scanVideo() {
 			}
 			cur.ts, cur.hasTS = dts(pkt[:])
 		}
-		if len(cur.pkts) >= maxUnitBytes && !cur.hasTS {
+		if len(cur.pkts) > maxUnitBytes-pktSize {
+			if cur.hasTS {
+				in.end(errors.New("tsmerge: video unit exceeds 4 MiB"))
+				return
+			}
 			if !flush() {
 				return
 			}
@@ -214,6 +229,7 @@ func (in *input) scanVideo() {
 // scanAudio cuts an audio stream into frames of the elementary streams its
 // PMT declares; nothing else of it is kept.
 func (in *input) scanAudio() {
+	defer in.recoverInput()
 	var (
 		pkt     [pktSize]byte
 		pmtPID  uint16
@@ -263,6 +279,10 @@ func (in *input) scanAudio() {
 			started = true
 		}
 		if started {
+			if len(cur.pkts) > maxUnitBytes-pktSize {
+				in.end(errors.New("tsmerge: audio unit exceeds 4 MiB"))
+				return
+			}
 			cur.pkts = append(cur.pkts, pkt[:]...)
 		}
 	}
@@ -393,6 +413,12 @@ func (m *Merger) wait(i int, until time.Time) (u unit, ok, ended bool) {
 }
 
 func (m *Merger) run() {
+	defer func() {
+		if recover() != nil {
+			m.pw.CloseWithError(errors.New("tsmerge: merge parser panic"))
+			m.stop()
+		}
+	}()
 	n := len(m.audio)
 	heads := make([]*unit, n)
 	late := make([]bool, n)     // went quiet for maxWait: not waited for until it speaks
@@ -485,9 +511,19 @@ func (m *Merger) run() {
 					if h.hasTS {
 						last[i] = h.ts
 					}
+					if len(h.pkts) > maxUnitBytes-len(m.out) {
+						fail(errors.New("tsmerge: output batch exceeds 4 MiB"))
+						return
+					}
 					m.audioOut(i, h)
 				}
 			}
+		}
+		// A replaced PMT needs at most six transport packets.
+		videoBound := len(v.pkts) + len(v.pmtAt)*(1+tspes.MaxSectionBytes/184)*pktSize
+		if videoBound > maxUnitBytes-len(m.out) {
+			fail(errors.New("tsmerge: output batch exceeds 4 MiB"))
+			return
 		}
 		m.videoOut(&v)
 		if _, err := m.pw.Write(m.out); err != nil {

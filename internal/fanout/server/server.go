@@ -956,10 +956,11 @@ type Manager struct {
 	fileRoots []string
 	files     map[string]*Stream
 
-	ffmpegBin string       // ffmpeg path for the "send message" drawtext overlay
-	fontPath  string       // font file for the overlay text
-	signals   *signalStore // pending per-uuid "send message" overlays
-	events    *eventLog    // monitor transitions for GET /events (events.go)
+	ffmpegBin      string            // ffmpeg path for the "send message" drawtext overlay
+	fontPath       string            // font file for the overlay text
+	sourceEncoders map[string]string // startup-owned paths for source fallback
+	signals        *signalStore      // pending per-uuid "send message" overlays
+	events         *eventLog         // monitor transitions for GET /events (events.go)
 
 	// sup supervises per-stream encoder processes when the node has taken that
 	// over from the panel watchdog (docs/adr/0002-monitor-in-daemon.md). nil
@@ -1014,12 +1015,13 @@ func (m *Manager) SetWriteTimeout(d time.Duration) {
 // grace period for control-managed streams.
 func NewManager(maxGOP int, maxPrebufMS int64, hlsTarget float64, hlsWindow int, grace time.Duration) *Manager {
 	m := &Manager{
-		streams:      make(map[string]*Stream),
-		maxGOP:       maxGOP,
-		grace:        grace,
-		defaultChunk: defaultChunk,
-		signals:      newSignalStore(),
-		events:       newEventLog(),
+		streams:        make(map[string]*Stream),
+		maxGOP:         maxGOP,
+		grace:          grace,
+		defaultChunk:   defaultChunk,
+		signals:        newSignalStore(),
+		events:         newEventLog(),
+		sourceEncoders: map[string]string{"": "ffmpeg", "ffmpeg": "ffmpeg"},
 	}
 	m.maxPrebufMS.Store(maxPrebufMS)
 	m.defaultPrebufMS.Store(int64(defaults.CfgDefaultPrebufferSec) * 1000) // fallback only; panel is authoritative
@@ -2015,13 +2017,18 @@ func (m *Manager) serveControl(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad config", http.StatusBadRequest)
 			return
 		}
+		bin, ok := m.sourceEncoders[c.Ffmpeg]
+		if !ok {
+			http.Error(w, "source encoder is not allowed", http.StatusBadRequest)
+			return
+		}
 		if !m.Register(id, puller.Source{
 			URLs:      c.URLs,
 			UserAgent: c.UA,
 			Proxy:     c.Proxy,
 			Cookie:    c.Cookie,
 			Headers:   c.Headers,
-			FfmpegBin: c.Ffmpeg,
+			FfmpegBin: bin,
 			Backend:   normalizeBackend(c.Backend),
 		}, c.Chunk) {
 			// Teardowns beat every attempt, so this channel has no source here.

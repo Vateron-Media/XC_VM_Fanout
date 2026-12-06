@@ -357,9 +357,12 @@ func AdoptHTTP(ctx context.Context, resp *http.Response, opt Options) (io.ReadCl
 		return nil, err
 	}
 	final := resp.Request.URL // honour redirects when resolving segment URIs
-	// A caller that fetched the URL itself (internal/fanout/puller) has not pinned the
-	// source's headers to a host yet. The response says which one it was.
-	opt = opt.scopedTo(final)
+	// Adoption must retain the original credential scope, even after a redirect.
+	origin := resp.Request
+	for origin.Response != nil && origin.Response.Request != nil {
+		origin = origin.Response.Request
+	}
+	opt = opt.scopedTo(origin.URL)
 
 	// Bound the reads THIS function makes — the sniff below and the playlist
 	// read. They are the two that come first and they used to be unbounded: the

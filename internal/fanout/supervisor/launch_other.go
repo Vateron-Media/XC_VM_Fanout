@@ -21,6 +21,12 @@ func shellLauncher(context.Context, string, string) (Process, error) {
 
 func CommandLauncher(string, string, ...string) Launcher { return shellLauncher }
 
+func commandValidator(string, string, ...string) func(Source) error {
+	return func(Source) error {
+		return errors.New("supervisor: launching encoders is only supported on unix")
+	}
+}
+
 func CommandDriverLauncher(map[string]string) DriverLauncher {
 	return func(context.Context, string, []string, string) (Process, error) {
 		return nil, errors.New("supervisor: launching drivers is only supported on unix")

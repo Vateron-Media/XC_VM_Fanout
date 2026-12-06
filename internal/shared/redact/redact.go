@@ -45,13 +45,12 @@ var secretParams = map[string]bool{
 // scheme, host, stream id and query structure intact so the line still says
 // which source failed and why.
 //
-// A string that does not parse as a URL is returned with only its userinfo
-// masked: it is still worth logging (it is usually a typo the operator has to
-// see), and the one thing that must not survive is the password.
+// A malformed URL still has its recognizable credentials masked: a typo in the
+// host must not expose the account when the failure is logged.
 func URL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
-		return maskUserinfo(raw)
+		return maskInvalidURL(raw)
 	}
 	if u.User != nil {
 		// Only rewrite what is actually a credential. ffmpeg's multicast form is
@@ -66,6 +65,25 @@ func URL(raw string) string {
 	u.Path = maskPath(u.Path)
 	u.RawQuery = maskQuery(u.RawQuery)
 	return u.String()
+}
+
+func maskInvalidURL(raw string) string {
+	address, fragment, hasFragment := strings.Cut(maskUserinfo(raw), "#")
+	address, query, hasQuery := strings.Cut(address, "?")
+	if scheme := strings.Index(address, "://"); scheme >= 0 {
+		start := scheme + 3
+		if slash := strings.IndexByte(address[start:], '/'); slash >= 0 {
+			start += slash
+			address = address[:start] + maskPath(address[start:])
+		}
+	}
+	if hasQuery {
+		address += "?" + maskQuery(query)
+	}
+	if hasFragment {
+		address += "#" + fragment
+	}
+	return address
 }
 
 // URLs redacts a list of candidate sources for a single log line.
@@ -128,7 +146,8 @@ func maskQuery(raw string) string {
 			end += i
 		}
 		if eq := strings.IndexByte(raw[i:end], '='); eq >= 0 {
-			if secretParams[strings.ToLower(raw[i:i+eq])] {
+			key, err := url.QueryUnescape(raw[i : i+eq])
+			if err == nil && secretParams[strings.ToLower(key)] {
 				masked := append(out[:i+eq+1:i+eq+1], mask...)
 				out = append(masked, out[end:]...)
 				raw = string(out)

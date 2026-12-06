@@ -43,7 +43,8 @@ type Options struct {
 	// on a separate CDN name; sending the origin's vhost to that CDN is the 404
 	// the line exists to avoid. Empty means "unknown", where the line still
 	// applies: it is the most specific thing anyone said about the source.
-	hostScope string
+	hostScope  string
+	httpsScope bool
 }
 
 // scopedTo pins the configured Host override to the host of the URL the source
@@ -52,6 +53,7 @@ type Options struct {
 func (o Options) scopedTo(u *url.URL) Options {
 	if o.hostScope == "" && u != nil {
 		o.hostScope = u.Host
+		o.httpsScope = u.Scheme == "https"
 	}
 	return o
 }
@@ -62,7 +64,7 @@ func (o Options) hostInScope(req *http.Request) bool {
 	if o.hostScope == "" || req.URL == nil {
 		return true
 	}
-	return strings.EqualFold(req.URL.Host, o.hostScope)
+	return strings.EqualFold(req.URL.Host, o.hostScope) && (!o.httpsScope || req.URL.Scheme == "https")
 }
 
 // Timeouts. Bounded fetches (playlists, segments) get a whole-request deadline;

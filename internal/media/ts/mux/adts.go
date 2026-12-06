@@ -34,6 +34,11 @@ var ErrNotADTS = errors.New("tsmux: not an ADTS AAC stream")
 // for the length arithmetic.
 const adtsHeaderLen = 7
 
+// Far above a minute of 192 kHz AAC. Keep frame metadata and the
+// MPEG-TS expansion bounded even when every input frame has only one byte.
+const maxFramesPerSegment = 1 << 16
+const maxMuxedSegmentBytes = 64 << 20
+
 // sampleRates is the ADTS sampling_frequency_index table.
 var sampleRates = [16]int{
 	96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
@@ -93,6 +98,7 @@ func skipID3(b []byte) []byte {
 func parseADTS(b []byte) ([]frame, error) {
 	b = skipID3(b)
 	var out []frame
+	outputBound := 2 * packetSize
 	for i := 0; i < len(b); {
 		if len(b)-i < adtsHeaderLen {
 			return nil, fmt.Errorf("%w: %d trailing bytes, short of a header", ErrNotADTS, len(b)-i)
@@ -108,10 +114,20 @@ func parseADTS(b []byte) ([]frame, error) {
 		}
 		// aac_frame_length spans the header, the optional CRC and the payload.
 		n := int(h[3]&0x03)<<11 | int(h[4])<<3 | int(h[5])>>5
-		if n < adtsHeaderLen || i+n > len(b) {
+		headerLen := adtsHeaderLen
+		if h[1]&1 == 0 {
+			headerLen += 2
+		}
+		if n <= headerLen || n > len(b)-i {
 			return nil, fmt.Errorf("%w: frame length %d at offset %d does not fit the body (%d bytes)",
 				ErrNotADTS, n, i, len(b))
 		}
+		// PES header, first-packet adaptation and padding, plus a table pair.
+		frameBound := ((n+32+183)/184 + 2) * packetSize
+		if len(out) >= maxFramesPerSegment || frameBound > maxMuxedSegmentBytes-outputBound {
+			return nil, fmt.Errorf("%w: segment exceeds frame/output budget", ErrNotADTS)
+		}
+		outputBound += frameBound
 		out = append(out, frame{data: b[i : i+n], sampleRate: rate})
 		i += n
 	}

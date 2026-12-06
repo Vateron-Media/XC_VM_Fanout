@@ -22,6 +22,7 @@ package fanoutcmd
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -133,6 +134,9 @@ func Main(ver string) {
 	if *showVersion {
 		fmt.Println(buildVersion())
 		return
+	}
+	if err := restrictDaemonLog(os.Stderr); err != nil {
+		log.Fatalf("daemon log permissions: %v", err)
 	}
 
 	// Debug mode: -debug/-debug-cats, or XC_FANOUT_DEBUG. When on, switch the
@@ -493,8 +497,9 @@ func listenUnix(path string, h http.Handler) (*http.Server, func(), error) {
 
 func listenUnixMode(path string, mode os.FileMode, h http.Handler) (*http.Server, func(), error) {
 	if dir := filepath.Dir(path); dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
-		_ = os.Chmod(dir, 0o755)
+		if err := makeSocketDir(dir); err != nil {
+			return nil, nil, fmt.Errorf("socket directory %s: %w", dir, err)
+		}
 	}
 	if socketAnswers(path) {
 		return nil, nil, fmt.Errorf("listen %s: another xc_fanout is already listening there; refusing to take its socket", path)
@@ -535,6 +540,36 @@ func listenUnixMode(path string, mode os.FileMode, h http.Handler) (*http.Server
 			_ = os.Remove(path)
 		}
 	}, nil
+}
+
+// The launcher may have opened a regular log file before our private umask.
+func restrictDaemonLog(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Mode().IsRegular() {
+		return f.Chmod(0o600)
+	}
+	return nil
+}
+
+// Set traversal permissions only on directories we create under the private umask.
+func makeSocketDir(dir string) error {
+	err := os.Mkdir(dir, 0o755)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := makeSocketDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+		err = os.Mkdir(dir, 0o755)
+	}
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o755)
 }
 
 // ownedListener records that the socket file has been unlinked — which is what

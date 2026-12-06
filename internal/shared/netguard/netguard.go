@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -18,6 +19,9 @@ import (
 )
 
 const MaxRedirects = 3
+
+const defaultMaxProxyResponseHeaderBytes = 1 << 20
+const maxCachedProxyTransports = 64
 
 type Transport struct {
 	Base         http.RoundTripper
@@ -61,7 +65,7 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 						response, err = t.forwardProxyTransport(proxyBase, proxyURL).RoundTrip(request)
 					case proxyURL.Scheme == "socks5" || proxyURL.Scheme == "socks5h":
 						request, key := pinProxyRequest(r, ip)
-						response, err = t.socksTransport(proxyBase, proxyURL.String()+"\x00"+key, r.URL.Hostname()).RoundTrip(request)
+						response, err = t.socksTransport(proxyBase, proxyURL, proxyURL.String()+"\x00"+key, r.URL.Hostname()).RoundTrip(request)
 					default:
 						target := pinnedAddress(r.URL, ip)
 						key := proxyURL.String() + "\x00" + target
@@ -131,24 +135,21 @@ func pinProxyRequest(r *http.Request, ip net.IP) (*http.Request, string) {
 	return request, r.URL.Scheme + "\x00" + host + "\x00" + r.URL.Hostname()
 }
 
-func (t *Transport) socksTransport(base *http.Transport, key, serverName string) *http.Transport {
+func (t *Transport) socksTransport(base *http.Transport, proxyURL *url.URL, key, serverName string) *http.Transport {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if transport := t.proxyTransports[key]; transport != nil {
 		return transport
 	}
 	transport := base.Clone()
+	transport.Proxy = http.ProxyURL(proxyURL)
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	} else {
 		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
 	}
 	transport.TLSClientConfig.ServerName = serverName
-	if t.proxyTransports == nil {
-		t.proxyTransports = make(map[string]*http.Transport)
-	}
-	t.proxyTransports[key] = transport
-	return transport
+	return t.cacheProxyTransport(key, transport)
 }
 
 func (t *Transport) forwardProxyTransport(base *http.Transport, proxyURL *url.URL) *http.Transport {
@@ -160,11 +161,7 @@ func (t *Transport) forwardProxyTransport(base *http.Transport, proxyURL *url.UR
 	}
 	transport := base.Clone()
 	transport.Proxy = http.ProxyURL(proxyURL)
-	if t.proxyTransports == nil {
-		t.proxyTransports = make(map[string]*http.Transport)
-	}
-	t.proxyTransports[key] = transport
-	return transport
+	return t.cacheProxyTransport(key, transport)
 }
 
 func pinnedAddress(u *url.URL, ip net.IP) string {
@@ -191,11 +188,22 @@ func (t *Transport) proxyTransport(base *http.Transport, key string, proxyURL *u
 	transport := base.Clone()
 	transport.Proxy = nil
 	transport.DialContext = proxyTunnelDial(base, proxyURL, target)
+	return t.cacheProxyTransport(key, transport), nil
+}
+
+// Caller holds t.mu; eviction closes only idle connections, preserving live bodies.
+func (t *Transport) cacheProxyTransport(key string, transport *http.Transport) *http.Transport {
 	if t.proxyTransports == nil {
 		t.proxyTransports = make(map[string]*http.Transport)
 	}
+	if len(t.proxyTransports) >= maxCachedProxyTransports {
+		for _, cached := range t.proxyTransports {
+			cached.CloseIdleConnections()
+		}
+		clear(t.proxyTransports)
+	}
 	t.proxyTransports[key] = transport
-	return transport, nil
+	return transport
 }
 
 func proxyTunnelDial(base *http.Transport, proxyURL *url.URL, target string) func(context.Context, string, string) (net.Conn, error) {
@@ -241,10 +249,18 @@ func proxyTunnelDial(base *http.Transport, proxyURL *url.URL, target string) fun
 			conn.Close()
 			return nil, err
 		}
-		reader := bufio.NewReader(conn)
+		limit := base.MaxResponseHeaderBytes
+		if limit <= 0 {
+			limit = defaultMaxProxyResponseHeaderBytes
+		}
+		headers := &io.LimitedReader{R: conn, N: limit}
+		reader := bufio.NewReader(headers)
 		resp, err := http.ReadResponse(reader, req)
 		if err != nil {
 			conn.Close()
+			if headers.N == 0 {
+				return nil, fmt.Errorf("proxy CONNECT response headers exceed %d bytes", limit)
+			}
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -252,7 +268,9 @@ func proxyTunnelDial(base *http.Transport, proxyURL *url.URL, target string) fun
 			return nil, fmt.Errorf("proxy CONNECT: %s", resp.Status)
 		}
 		_ = conn.SetDeadline(time.Time{})
-		return &bufferedConn{Conn: conn, reader: reader}, nil
+		// Keep any tunnel bytes read with the headers, then lift the header limit.
+		buffered := io.LimitReader(reader, int64(reader.Buffered()))
+		return &bufferedConn{Conn: conn, reader: bufio.NewReader(io.MultiReader(buffered, conn))}, nil
 	}
 }
 

@@ -125,3 +125,14 @@ func TestMatchRunningSourceIgnoresShellQuoting(t *testing.T) {
 		t.Error("picked one of two sources that share a command line")
 	}
 }
+
+func TestMatchRunningSourceHandlesNativeDispatcherAlias(t *testing.T) {
+	sources := []Source{
+		{Label: "primary", Cmd: "/home/xc_vm/bin/xc_node remux -i http://primary/1.ts"},
+		{Label: "backup", Cmd: "/home/xc_vm/bin/xc_node remux -i http://backup/2.ts"},
+	}
+	idx, fallback, ok := matchRunningSource("xc_fanout remux -i http://backup/2.ts", sources)
+	if !ok || idx != 1 || fallback {
+		t.Fatalf("matched source %d (fallback=%v, ok=%v), want native backup", idx, fallback, ok)
+	}
+}

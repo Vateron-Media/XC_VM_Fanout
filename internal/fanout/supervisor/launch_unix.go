@@ -25,28 +25,62 @@ import (
 // paths always come from daemon startup configuration.
 func CommandLauncher(encoder, fanout string, additionalEncoders ...string) Launcher {
 	return func(ctx context.Context, cmdline, stderrPath string) (Process, error) {
-		argv, err := splitCommand(cmdline)
+		bin, argv, err := trustedCommand(cmdline, encoder, fanout, additionalEncoders)
 		if err != nil {
 			return nil, err
 		}
-		requested := filepath.Clean(argv[0])
-		bin := ""
-		switch {
-		case requested == filepath.Clean(encoder), !filepath.IsAbs(requested) && requested == filepath.Base(encoder):
-			bin = encoder
-		case filepath.Base(requested) == "xc_fanout":
-			bin = fanout
+		return launchArgv(ctx, bin, argv, stderrPath)
+	}
+}
+
+func trustedCommand(line, encoder, fanout string, additionalEncoders []string) (string, []string, error) {
+	argv, err := splitCommand(line)
+	if err != nil {
+		return "", nil, err
+	}
+	requested := filepath.Clean(argv[0])
+	bin := ""
+	native := false
+	switch {
+	case requested == filepath.Clean(encoder), !filepath.IsAbs(requested) && requested == filepath.Base(encoder):
+		bin = encoder
+	case requested == filepath.Clean(fanout), filepath.Base(requested) == "xc_fanout":
+		bin, native = fanout, true
+	}
+	for _, allowed := range additionalEncoders {
+		if requested == filepath.Clean(allowed) {
+			bin, native = allowed, false
+			break
 		}
-		for _, allowed := range additionalEncoders {
-			if requested == filepath.Clean(allowed) {
-				bin = allowed
-				break
+	}
+	if bin == "" {
+		return "", nil, fmt.Errorf("monitor executable %q is not allowed", filepath.Base(argv[0]))
+	}
+	if native {
+		// os.Executable may resolve to xc_node; its dispatcher needs this alias.
+		if !strings.Contains(filepath.Base(argv[0]), "xc_fanout") {
+			argv[0] = "xc_fanout"
+		}
+	} else {
+		argv[0] = bin
+	}
+	return bin, argv, nil
+}
+
+func commandValidator(encoder, fanout string, additionalEncoders ...string) func(Source) error {
+	return func(src Source) error {
+		for _, line := range []string{src.Cmd, src.FallbackCmd} {
+			if line != "" {
+				if _, _, err := trustedCommand(line, encoder, fanout, additionalEncoders); err != nil {
+					return err
+				}
 			}
 		}
-		if bin == "" {
-			return nil, fmt.Errorf("monitor executable %q is not allowed", filepath.Base(argv[0]))
+		if src.ProbeCmd != "" {
+			_, err := probeArguments(src.ProbeCmd)
+			return err
 		}
-		return launchArgv(ctx, bin, argv[1:], stderrPath)
+		return nil
 	}
 }
 
@@ -56,7 +90,7 @@ func CommandDriverLauncher(drivers map[string]string) DriverLauncher {
 		if !ok {
 			return nil, fmt.Errorf("driver %q is not allowed", id)
 		}
-		return launchArgv(ctx, bin, append([]string(nil), args...), stderrPath)
+		return launchArgv(ctx, bin, append([]string{bin}, args...), stderrPath)
 	}
 }
 
@@ -67,10 +101,10 @@ func shellLauncher(ctx context.Context, cmdline, stderrPath string) (Process, er
 	if err != nil {
 		return nil, err
 	}
-	return launchArgv(ctx, argv[0], argv[1:], stderrPath)
+	return launchArgv(ctx, argv[0], argv, stderrPath)
 }
 
-func launchArgv(ctx context.Context, bin string, args []string, stderrPath string) (Process, error) {
+func launchArgv(ctx context.Context, bin string, argv []string, stderrPath string) (Process, error) {
 	// exec.Command, NOT exec.CommandContext. CommandContext kills the process
 	// when ctx is cancelled, and this ctx dies with the supervisor -- so a daemon
 	// shutdown would take every encoder on the node with it, and the survivor
@@ -79,7 +113,8 @@ func launchArgv(ctx context.Context, bin string, args []string, stderrPath strin
 	// health verdict) and is otherwise left alone, so stopping the daemon leaves
 	// the channels on air for the next one to adopt.
 	_ = ctx
-	cmd := exec.Command(bin, args...)
+	cmd := exec.Command(bin, argv[1:]...)
+	cmd.Args[0] = argv[0]
 
 	// Give the encoder its own process group, so a kill can take down anything
 	// it spawned rather than leaving strays behind holding the source open.
@@ -113,10 +148,12 @@ func splitCommand(line string) ([]string, error) {
 	var word strings.Builder
 	quote := byte(0)
 	escaped := false
+	started := false
 	flush := func() {
-		if word.Len() > 0 {
+		if started {
 			out = append(out, word.String())
 			word.Reset()
+			started = false
 		}
 	}
 	for i := 0; i < len(line); i++ {
@@ -127,7 +164,20 @@ func splitCommand(line string) ([]string, error) {
 			continue
 		}
 		if c == '\\' && quote != '\'' {
+			if i+1 < len(line) {
+				next := line[i+1]
+				if next == '\n' {
+					i++
+					continue
+				}
+				if quote == '"' && !strings.ContainsRune("$`\"\\", rune(next)) {
+					word.WriteByte(c)
+					started = true
+					continue
+				}
+			}
 			escaped = true
+			started = true
 			continue
 		}
 		if quote != 0 {
@@ -141,12 +191,14 @@ func splitCommand(line string) ([]string, error) {
 		switch c {
 		case '\'', '"':
 			quote = c
+			started = true
 		case ' ', '\t', '\r', '\n':
 			flush()
 		case ';', '|', '&', '<', '>':
 			return nil, fmt.Errorf("monitor command contains shell operator %q", c)
 		default:
 			word.WriteByte(c)
+			started = true
 		}
 	}
 	if escaped || quote != 0 {
@@ -168,17 +220,25 @@ func CommandProber(encoder string) Prober {
 		probe = "ffprobe"
 	}
 	return func(ctx context.Context, line string) bool {
-		argv, err := splitCommand(line)
+		args, err := probeArguments(line)
 		if err != nil {
 			return false
 		}
-		for i, arg := range argv {
-			if filepath.Base(arg) == "ffprobe" {
-				return runProbe(ctx, probe, argv[i+1:])
-			}
-		}
-		return false
+		return runProbe(ctx, probe, args)
 	}
+}
+
+func probeArguments(line string) ([]string, error) {
+	argv, err := splitCommand(line)
+	if err != nil {
+		return nil, err
+	}
+	for i, arg := range argv {
+		if filepath.Base(arg) == "ffprobe" {
+			return argv[i+1:], nil
+		}
+	}
+	return nil, errors.New("monitor probe has no ffprobe command")
 }
 
 func CommandDriverProber(drivers map[string]string) DriverProber {

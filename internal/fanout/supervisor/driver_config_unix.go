@@ -3,6 +3,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -53,6 +54,10 @@ func loadDriverConfig(path string, owner uint32) (map[string]string, error) {
 	}
 	if len(body) > maxDriverConfigBytes {
 		return nil, fmt.Errorf("driver config exceeds %d bytes", maxDriverConfigBytes)
+	}
+	// PHP's json_encode([]) represents a valid empty encoder allowlist.
+	if bytes.Equal(bytes.TrimSpace(body), []byte("[]")) {
+		return out, nil
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("driver config: %w", err)

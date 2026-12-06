@@ -10,6 +10,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -215,6 +217,49 @@ func TestCommandLauncherAllowsConfiguredEncoderPath(t *testing.T) {
 	_ = proc.Wait()
 	if got, _ := os.ReadFile(marker); string(got) != "gpu" {
 		t.Fatalf("selected encoder = %q, want gpu", got)
+	}
+}
+
+func TestCommandLauncherNativeDispatch(t *testing.T) {
+	if os.Getenv("XCVM_TEST_NATIVE_LAUNCH") == "1" {
+		if filepath.Base(os.Args[0]) != "xc_fanout" || os.Args[len(os.Args)-1] != "remux" {
+			os.Exit(19)
+		}
+		os.Exit(0)
+	}
+	t.Setenv("XCVM_TEST_NATIVE_LAUNCH", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch := CommandLauncher("/trusted/ffmpeg", exe)
+	for _, requested := range []string{"xc_fanout", exe} {
+		line := strconv.Quote(requested) + " -test.run=^TestCommandLauncherNativeDispatch$ -- remux"
+		proc, err := launch(context.Background(), line, "")
+		if err != nil {
+			t.Errorf("native launch via %s: %v", requested, err)
+			continue
+		}
+		if err := proc.Wait(); err != nil {
+			t.Errorf("native dispatch via %s: %v", requested, err)
+		}
+	}
+}
+
+func TestSplitCommandPreservesQuotedArguments(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want []string
+	}{
+		{`ffmpeg -metadata '' -headers "" -i input`, []string{"ffmpeg", "-metadata", "", "-headers", "", "-i", "input"}},
+		{`ffmpeg -vf "drawtext=text=a\:b\,c"`, []string{"ffmpeg", "-vf", `drawtext=text=a\:b\,c`}},
+		{`ffmpeg "a\\b\"c\$d"`, []string{"ffmpeg", `a\b"c$d`}},
+		{"ffmpeg \\\n -i input", []string{"ffmpeg", "-i", "input"}},
+	} {
+		got, err := splitCommand(tc.line)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("splitCommand(%q) = %#v, %v; want %#v", tc.line, got, err, tc.want)
+		}
 	}
 }
 

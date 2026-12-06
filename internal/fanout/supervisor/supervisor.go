@@ -266,7 +266,8 @@ type Supervisor struct {
 	// handing over a whole node does not queue its streams behind one another.
 	idLocks map[string]*sync.Mutex
 
-	launch Launcher
+	launch   Launcher
+	validate func(Source) error
 	// hasData reports whether bytes arrived for the stream AFTER since — the
 	// moment this start was launched. "Has this stream ever had data" is not the
 	// question: the daemon's Stream outlives every encoder, so once a channel had
@@ -305,14 +306,10 @@ const audioLossRetryDefault = 300 * time.Second
 // direct form of the question the panel could only answer by polling for a
 // playlist file. A nil hasData treats a live process as started.
 func New(launch Launcher, hasData func(id string, since time.Time) bool) *Supervisor {
-	if launch == nil {
-		exe, _ := os.Executable()
-		launch = CommandLauncher("ffmpeg", exe)
-	}
 	if hasData == nil {
 		hasData = func(string, time.Time) bool { return true }
 	}
-	return &Supervisor{
+	s := &Supervisor{
 		procs:          make(map[string]*stream),
 		idLocks:        make(map[string]*sync.Mutex),
 		launch:         launch,
@@ -325,6 +322,20 @@ func New(launch Launcher, hasData func(id string, since time.Time) bool) *Superv
 		find:           findProcess,
 		killPID:        killProcess,
 	}
+	if launch == nil {
+		exe, _ := os.Executable()
+		s.WithCommands("ffmpeg", exe)
+	}
+	return s
+}
+
+// WithCommands installs trusted launch/probe paths and rejects unsupported
+// commands before a hand-over replaces a running stream or its PHP monitor.
+func (s *Supervisor) WithCommands(encoder, fanout string, additionalEncoders ...string) *Supervisor {
+	s.launch = CommandLauncher(encoder, fanout, additionalEncoders...)
+	s.probe = CommandProber(encoder)
+	s.validate = commandValidator(encoder, fanout, additionalEncoders...)
+	return s
 }
 
 // WithVitals supplies the stream-health source the watch loop judges against.
@@ -443,6 +454,10 @@ func (s *Supervisor) Supervise(id string, spec Spec) error {
 		if src.DriverID != "" {
 			if _, ok := s.drivers[src.DriverID]; !ok {
 				return fmt.Errorf("source %d names unknown driver %q", i, src.DriverID)
+			}
+		} else if s.validate != nil {
+			if err := s.validate(src); err != nil {
+				return fmt.Errorf("source %d: %w", i, err)
 			}
 		}
 	}

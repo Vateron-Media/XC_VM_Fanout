@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -235,6 +236,7 @@ func (m *Manager) EnableSupervision(encoder ...string) {
 }
 
 func (m *Manager) EnableSupervisionWithDrivers(bin string, drivers map[string]string, encoderConfigs ...map[string]string) {
+	m.sourceEncoders = map[string]string{"": bin, bin: bin, filepath.Base(bin): bin}
 	m.vitals = newVitalsSampler()
 	m.meta = newMetaCache()
 	exe, _ := os.Executable()
@@ -242,11 +244,12 @@ func (m *Manager) EnableSupervisionWithDrivers(bin string, drivers map[string]st
 	if len(encoderConfigs) > 0 {
 		for _, path := range encoderConfigs[0] {
 			encoders = append(encoders, path)
+			m.sourceEncoders[path] = path
 		}
 	}
-	m.sup = supervisor.New(supervisor.CommandLauncher(bin, exe, encoders...), m.streamHasData).
+	m.sup = supervisor.New(nil, m.streamHasData).
+		WithCommands(bin, exe, encoders...).
 		WithVitals(m.sample).
-		WithProber(supervisor.CommandProber(bin)).
 		WithDrivers(drivers)
 }
 
