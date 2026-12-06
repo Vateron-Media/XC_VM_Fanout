@@ -21,7 +21,7 @@ func supervisingManager(t *testing.T, on bool) (*Manager, http.Handler) {
 	v := config.Defaults()
 	v.Supervise = on
 	m.ApplyConfig(v)
-	m.EnableSupervision()
+	m.EnableSupervision("sleep")
 	t.Cleanup(func() { m.sup.ReleaseAll() })
 	return m, m.ControlHandler()
 }
@@ -33,6 +33,42 @@ func do(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
 }
 
 const sleepSpec = `{"sources":[{"label":"src","cmd":"sleep 30"}],"policy":{"start_timeout_sec":30}}`
+
+func TestMonitorRefusesUnsupportedCommandsBeforeHandOver(t *testing.T) {
+	for _, source := range []string{
+		`{"cmd":"php console.php source:run 7"}`,
+		`{"cmd":"sleep 30","fallback_cmd":"php console.php source:run 7"}`,
+		`{"cmd":"sleep 30","probe_cmd":"php console.php source:probe 7"}`,
+	} {
+		t.Run(source, func(t *testing.T) {
+			m, h := supervisingManager(t, true)
+			if rec := do(h, http.MethodPut, "/monitor/7", `{"sources":[`+source+`]}`); rec.Code != http.StatusBadRequest {
+				t.Fatalf("unsupported source = %d %s, want 400 so PHP can keep its monitor", rec.Code, rec.Body)
+			}
+			if m.sup.State("7").Supervised {
+				t.Fatal("an unsupported source was handed over")
+			}
+		})
+	}
+}
+
+func TestMonitorRefusedUpdateLeavesRunningEncoder(t *testing.T) {
+	m, h := supervisingManager(t, true)
+	if rec := do(h, http.MethodPut, "/monitor/7", sleepSpec); rec.Code != http.StatusNoContent {
+		t.Fatalf("initial hand-over = %d %s", rec.Code, rec.Body)
+	}
+	if !waitFor(func() bool { return m.sup.State("7").Running }) {
+		t.Fatal("initial encoder did not start")
+	}
+	before := m.sup.State("7")
+	bad := `{"sources":[{"cmd":"php console.php source:run 7"}]}`
+	if rec := do(h, http.MethodPut, "/monitor/7", bad); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported replacement = %d %s, want 400", rec.Code, rec.Body)
+	}
+	if after := m.sup.State("7"); !after.Running || after.PID != before.PID {
+		t.Fatalf("refused replacement changed running encoder: before=%+v after=%+v", before, after)
+	}
+}
 
 // TestHandOverRefusedWhileSuperviseOff: with supervise off a hand-over is a 501,
 // which the panel reads as "run it yourself" — and nothing is started.

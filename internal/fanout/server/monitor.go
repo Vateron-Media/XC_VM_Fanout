@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -213,7 +214,10 @@ func (m *Manager) serveMonitorStates(w http.ResponseWriter, _ *http.Request) {
 //
 // "remux_source_file": `xc_fanout remux -source_file` reads the source URL and
 // its fetch options from a file, so they stay out of /proc/<pid>/cmdline.
-var Features = []string{"remux", "drop_connection", "files", "file_urls", "remux_source_file"}
+//
+// "structured_drivers": monitor sources may select a root-allowlisted driver
+// by ID and pass argv arrays; client executable paths are never used.
+var Features = []string{"remux", "drop_connection", "files", "file_urls", "remux_source_file", "structured_drivers"}
 
 // EnableSupervision gives the manager an encoder supervisor. Streams are only
 // supervised once the panel PUTs a spec for one, so enabling this changes
@@ -223,10 +227,30 @@ var Features = []string{"remux", "drop_connection", "files", "file_urls", "remux
 // The supervisor confirms a start by asking whether the stream actually produced
 // bytes, which is this manager's own liveness mark: the panel could only answer
 // that question by polling for a playlist file to appear.
-func (m *Manager) EnableSupervision() {
+func (m *Manager) EnableSupervision(encoder ...string) {
+	bin := "ffmpeg"
+	if len(encoder) > 0 && encoder[0] != "" {
+		bin = encoder[0]
+	}
+	m.EnableSupervisionWithDrivers(bin, nil)
+}
+
+func (m *Manager) EnableSupervisionWithDrivers(bin string, drivers map[string]string, encoderConfigs ...map[string]string) {
+	m.sourceEncoders = map[string]string{"": bin, bin: bin, filepath.Base(bin): bin}
 	m.vitals = newVitalsSampler()
 	m.meta = newMetaCache()
-	m.sup = supervisor.New(nil, m.streamHasData).WithVitals(m.sample)
+	exe, _ := os.Executable()
+	encoders := []string{}
+	if len(encoderConfigs) > 0 {
+		for _, path := range encoderConfigs[0] {
+			encoders = append(encoders, path)
+			m.sourceEncoders[path] = path
+		}
+	}
+	m.sup = supervisor.New(nil, m.streamHasData).
+		WithCommands(bin, exe, encoders...).
+		WithVitals(m.sample).
+		WithDrivers(drivers)
 }
 
 // streamHasData reports whether a registered stream has ever published a

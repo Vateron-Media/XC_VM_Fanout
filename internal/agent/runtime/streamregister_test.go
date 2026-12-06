@@ -633,6 +633,7 @@ func TestResolveSpecIgnoresFfmpegExpansion(t *testing.T) {
 // the fanoutStub tests cannot see.
 func TestSeedThenUnseedDrivesRealManagerRegisterUnregister(t *testing.T) {
 	m := server.NewManager(1<<20, 0, 2, 6, time.Second)
+	m.EnableSupervision("/f") // the daemon and agent share the trusted encoder path
 	t.Cleanup(func() { m.UnregisterAll() })
 	sock := filepath.Join(t.TempDir(), "ctl.sock")
 	ln, err := net.Listen("unix", sock)

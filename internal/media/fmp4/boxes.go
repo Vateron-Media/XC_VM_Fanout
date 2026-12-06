@@ -46,7 +46,12 @@ type box struct {
 // header rather than resynchronising: a box tree whose sizes do not add up is
 // not something to guess at.
 func walk(b []byte, fn func(box) error) error {
+	boxes := 0
 	for off := 0; off < len(b); {
+		if boxes >= 1<<16 {
+			return fmt.Errorf("%w: too many MP4 boxes", ErrFormat)
+		}
+		boxes++
 		if len(b)-off < 8 {
 			return fmt.Errorf("%w: %d trailing bytes, short of a box header", ErrFormat, len(b)-off)
 		}

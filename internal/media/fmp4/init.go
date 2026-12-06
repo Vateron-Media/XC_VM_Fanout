@@ -62,6 +62,9 @@ func (i *Init) first(k Kind) *Track {
 // ParseInit reads an HLS EXT-X-MAP init segment: ftyp, then moov holding one
 // trak per elementary stream.
 func ParseInit(b []byte) (*Init, error) {
+	if len(b) > 4<<20 {
+		return nil, fmt.Errorf("%w: init exceeds 4 MiB", ErrFormat)
+	}
 	moov := find(b, "moov")
 	if moov == nil {
 		return nil, fmt.Errorf("%w: no moov in the init segment", ErrFormat)
@@ -73,6 +76,9 @@ func ParseInit(b []byte) (*Init, error) {
 			return nil, err
 		}
 		if t.Kind != KindOther {
+			if len(out.Tracks) >= 16 {
+				return nil, fmt.Errorf("%w: more than 16 tracks", ErrFormat)
+			}
 			out.Tracks = append(out.Tracks, t)
 		}
 	}
@@ -253,7 +259,8 @@ func parseESDS(t *Track, b []byte) error {
 // findDescriptor walks the MPEG-4 descriptor chain inside an esds for the
 // DecoderSpecificInfo (tag 0x05), which is the AudioSpecificConfig.
 func findDescriptor(b []byte) []byte {
-	for off := 0; off+2 <= len(b); {
+	depth := 0
+	for off := 0; off+2 <= len(b) && depth < 32; {
 		tag := b[off]
 		off++
 		// Descriptor lengths are 7 bits a byte, high bit continuing.
@@ -274,12 +281,16 @@ func findDescriptor(b []byte) []byte {
 			if size < 3 || off+3 > len(b) {
 				return nil
 			}
-			return findDescriptor(b[off+3 : off+size])
+			b, off = b[off+3:off+size], 0
+			depth++
+			continue
 		case 0x04: // DecoderConfigDescriptor: 13 fixed bytes, then children
 			if size < 13 || off+13 > len(b) {
 				return nil
 			}
-			return findDescriptor(b[off+13 : off+size])
+			b, off = b[off+13:off+size], 0
+			depth++
+			continue
 		case 0x05: // DecoderSpecificInfo
 			return b[off : off+size]
 		}

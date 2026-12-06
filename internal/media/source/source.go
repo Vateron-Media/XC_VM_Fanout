@@ -273,7 +273,7 @@ func openFile(name string) (io.ReadCloser, error) {
 // out the OS connect timeout before the caller can try the next URL. Redirects
 // are still followed: providers commonly 302 first.
 func newStreamClient(opt Options) *http.Client {
-	return &http.Client{Transport: opt.transport(8 * time.Second)}
+	return opt.client(opt.transport(8*time.Second), 0)
 }
 
 // clientBoundReadCloser ties a per-request http.Client's connection pool to the
@@ -357,9 +357,12 @@ func AdoptHTTP(ctx context.Context, resp *http.Response, opt Options) (io.ReadCl
 		return nil, err
 	}
 	final := resp.Request.URL // honour redirects when resolving segment URIs
-	// A caller that fetched the URL itself (internal/fanout/puller) has not pinned the
-	// source's headers to a host yet. The response says which one it was.
-	opt = opt.scopedTo(final)
+	// Adoption must retain the original credential scope, even after a redirect.
+	origin := resp.Request
+	for origin.Response != nil && origin.Response.Request != nil {
+		origin = origin.Response.Request
+	}
+	opt = opt.scopedTo(origin.URL)
 
 	// Bound the reads THIS function makes — the sniff below and the playlist
 	// read. They are the two that come first and they used to be unbounded: the

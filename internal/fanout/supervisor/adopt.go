@@ -182,5 +182,10 @@ func matchRunningSource(cmdline string, sources []Source) (int, bool, bool) {
 // it turns into can be compared: without quotes, and with every run of
 // whitespace as one space.
 func normaliseCmd(s string) string {
-	return strings.Join(strings.Fields(strings.NewReplacer("'", "", `"`, "").Replace(s)), " ")
+	words := strings.Fields(strings.NewReplacer("'", "", `"`, "").Replace(s))
+	if len(words) > 1 && words[1] == "remux" {
+		// The trusted executable may run under the xc_node dispatch alias.
+		words[0] = "xc_fanout"
+	}
+	return strings.Join(words, " ")
 }

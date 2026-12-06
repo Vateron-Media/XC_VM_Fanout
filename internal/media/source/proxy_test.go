@@ -79,3 +79,28 @@ func TestNoProxyStaysDirect(t *testing.T) {
 		t.Fatal("a source with no proxy configured got one")
 	}
 }
+
+func TestPrivateProxyIsAllowedForPublicDestination(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = rw.Flush()
+		if _, err := http.ReadRequest(rw.Reader); err == nil {
+			_, _ = rw.WriteString("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+			_ = rw.Flush()
+		}
+	}))
+	defer proxy.Close()
+
+	o := Options{Proxy: proxy.URL, BlockPrivate: true}
+	c := o.client(o.transport(time.Second), 5*time.Second)
+	resp, err := c.Get("http://8.8.8.8/live.ts")
+	if err != nil {
+		t.Fatalf("public destination through private proxy: %v", err)
+	}
+	resp.Body.Close()
+}

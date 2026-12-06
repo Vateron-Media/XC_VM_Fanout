@@ -30,6 +30,7 @@ import (
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/ingest"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/media/source"
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/shared/netguard"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/shared/redact"
 )
 
@@ -219,13 +220,14 @@ func isURLEnd(c byte) bool {
 
 // Source describes where and how to pull a live stream.
 type Source struct {
-	URLs      []string // candidate source URLs, tried in order
-	UserAgent string
-	Proxy     string // "host:port" HTTP proxy, optional
-	Cookie    string // optional Cookie header value
-	FfmpegBin string // ffmpeg path; "ffmpeg" if empty
-	Label     string // stream id, for debug logging only (no effect on behaviour)
-	Insecure  bool   // skip upstream TLS certificate verification (see -source-insecure)
+	URLs         []string // candidate source URLs, tried in order
+	UserAgent    string
+	Proxy        string // "host:port" HTTP proxy, optional
+	Cookie       string // optional Cookie header value
+	FfmpegBin    string // ffmpeg path; "ffmpeg" if empty
+	Label        string // stream id, for debug logging only (no effect on behaviour)
+	Insecure     bool   // skip upstream TLS certificate verification (see -source-insecure)
+	BlockPrivate bool   // refuse loopback, link-local and private HTTP(S) destinations
 	// Headers are extra request headers as raw "Key: value" lines, for an
 	// upstream that needs more than a User-Agent and a Cookie to answer. A
 	// source fetched without the headers it was configured with is a DIFFERENT
@@ -476,6 +478,10 @@ func isHLSRefusal(err error) bool {
 func pullOnce(ctx context.Context, client *http.Client, src Source, chunkSize int, publish func([]byte)) error {
 	var lastErr error
 	for _, raw := range src.URLs {
+		if err := validateSource(raw, src.BlockPrivate); err != nil {
+			lastErr = err
+			continue
+		}
 		// A scheme an HTTP GET cannot speak must not be probed with one. Every
 		// udp://, rtp:// and file:// source used to fail here with "unsupported
 		// protocol scheme", be counted as a probe failure and be skipped, so the
@@ -534,6 +540,28 @@ func pullOnce(ctx context.Context, client *http.Client, src Source, chunkSize in
 		lastErr = errors.New("no source urls")
 	}
 	return lastErr
+}
+
+func validateSource(raw string, strict bool) error {
+	if !strict {
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return errors.New("source URL is invalid")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return nil
+	case "udp", "rtp":
+		ip := net.ParseIP(u.Hostname())
+		if ip != nil && ip.IsMulticast() {
+			return nil
+		}
+		return errors.New("udp/rtp source must use a multicast address")
+	default:
+		return fmt.Errorf("source protocol %q is not allowed", u.Scheme)
+	}
 }
 
 // nativeOnlyScheme reports whether raw names a source that must bypass the HTTP
@@ -603,10 +631,8 @@ func isMP2T(resp *http.Response) bool {
 }
 
 func httpClient(src Source) (*http.Client, error) {
-	// Upstream TLS verification is opt-in (src.Insecure, from -source-insecure).
-	// The panel commonly pulls sources with self-signed or mismatched certs, so
-	// the daemon defaults to skipping verification — but a deployment that pulls
-	// only trusted HTTPS origins can turn it on.
+	// Upstream TLS verification is the default; src.Insecure is the explicit
+	// compatibility opt-out for a legacy origin.
 	//
 	// The timeouts bound everything EXCEPT the body: connect, TLS and the wait for
 	// response headers each get a deadline, and idle pooled connections expire. A
@@ -628,7 +654,13 @@ func httpClient(src Source) (*http.Client, error) {
 	if pu != nil {
 		tr.Proxy = http.ProxyURL(pu)
 	}
-	return &http.Client{Transport: tr}, nil // no client timeout: this is a long-lived stream
+	if src.BlockPrivate && pu == nil {
+		tr.DialContext = netguard.PublicDialContext(tr.DialContext)
+	}
+	return &http.Client{
+		Transport:     &netguard.Transport{Base: tr, BlockPrivate: src.BlockPrivate},
+		CheckRedirect: netguard.CheckRedirect(src.BlockPrivate),
+	}, nil // no client timeout: this is a long-lived stream
 }
 
 // proxyURL turns the configured proxy value into the address the transport and
@@ -660,6 +692,10 @@ func proxyURL(raw string) (*url.URL, error) {
 	}
 	u, err := url.Parse(v)
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return nil, fmt.Errorf("proxy %q: %w", redact.URL(raw), err)
 	}
 	if u.Host == "" {
@@ -733,11 +769,12 @@ func proxyForLog(raw string) string {
 // time, and every path that does not use it closes it.
 func convert(ctx context.Context, src Source, raw string, resp *http.Response, chunkSize int, publish func([]byte)) error {
 	opt := nativesrc.Options{
-		UserAgent: src.ua(),
-		Cookie:    src.Cookie,
-		Proxy:     src.Proxy,
-		Insecure:  src.Insecure,
-		Headers:   src.Headers,
+		UserAgent:    src.ua(),
+		Cookie:       src.Cookie,
+		Proxy:        src.Proxy,
+		Insecure:     src.Insecure,
+		Headers:      src.Headers,
+		BlockPrivate: src.BlockPrivate,
 	}
 
 	if src.Backend == BackendFfmpeg {
@@ -800,6 +837,9 @@ func convert(ctx context.Context, src Source, raw string, resp *http.Response, c
 		// thing they turned off.
 		return fmt.Errorf("native source declined (backend=native, no fallback): %w", err)
 	}
+	if !nativesrc.IsFormat(err) {
+		return err
+	}
 	src.reportPath(PathFfmpegBack)
 	dlog.Logf("puller", "id=%s native declined (%v); falling back to ffmpeg: %s", src.Label, err, redact.URL(raw))
 	// The refusal itself is a classification: every one of nativesrc's HLS
@@ -858,6 +898,27 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 		// options — must precede -i.
 		"-probesize", defaults.PullFfmpegProbeSize, "-analyzeduration", defaults.PullFfmpegAnalyzeDuration,
 	}
+	input := raw
+	if src.BlockPrivate {
+		if err := validateSource(raw, true); err != nil {
+			return err
+		}
+		if isHTTPScheme(raw) {
+			bridge, err := startFetchBridge(ctx, src, raw)
+			if err != nil {
+				return err
+			}
+			defer bridge.Close()
+			input = bridge.input
+			args = append(args,
+				"-protocol_whitelist", "http,tcp,crypto",
+				"-format_whitelist", "hls,dash,mpegts,mpeg,mov,matroska,webm,mp3,aac,ac3,eac3,ogg,wav,flac,flv,avi,h264,hevc,asf,rm,aiff,au,ape",
+				"-http_proxy", bridge.proxy, "-user_agent", "XC_VM_Fanout",
+				"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5")
+		} else {
+			args = append(args, "-protocol_whitelist", "udp,rtp", "-format_whitelist", "mpegts,rtp,aac,mp3,ac3,eac3,h264,hevc")
+		}
+	}
 	// Everything below is declared by the http/https PROTOCOL, not by ffmpeg
 	// itself, and ffmpeg treats an input option no protocol consumed as fatal:
 	// `-user_agent ... -i udp://…` prints "Option user_agent not found." and
@@ -865,7 +926,7 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 	// ffmpeg backend dead for every udp://, rtp:// and file:// source — the
 	// documented kill-switch and the auto fallback both died in under 100ms and
 	// were retried forever. Gate them on the scheme actually being HTTP.
-	if isHTTPScheme(raw) {
+	if isHTTPScheme(raw) && !src.BlockPrivate {
 		args = append(args, "-user_agent", src.ua(),
 			// HTTP reconnect (as the panel's own ffmpeg uses) rides out a
 			// transient fetch hiccup during warm-up without dropping the pull.
@@ -905,7 +966,7 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 		}
 	}
 	args = append(args,
-		"-i", raw, "-map", "0", "-c", "copy",
+		"-i", input, "-map", "0", "-c", "copy",
 		"-mpegts_flags", "+initial_discontinuity", "-pat_period", "2",
 		"-f", "mpegts", "-",
 	)
@@ -915,6 +976,17 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 	cctx, ccancel := context.WithCancel(ctx)
 	defer ccancel()
 	cmd := exec.CommandContext(cctx, bin, args...)
+	if src.BlockPrivate {
+		// Inherited proxy bypass rules must not let the child evade the bridge.
+		for _, value := range os.Environ() {
+			key, _, _ := strings.Cut(value, "=")
+			switch strings.ToLower(key) {
+			case "http_proxy", "https_proxy", "all_proxy", "no_proxy":
+				continue
+			}
+			cmd.Env = append(cmd.Env, value)
+		}
+	}
 	// Give the command its OWN process group and kill the whole group, not just
 	// the direct child. FfmpegBin is operator-supplied and a wrapper script (a
 	// ulimit shim, cpulimit, a logging wrapper) is an ordinary deployment: then
