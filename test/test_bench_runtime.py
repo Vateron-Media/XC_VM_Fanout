@@ -3,10 +3,13 @@ import io
 import bisect
 import hashlib
 import json
+import os
 from pathlib import Path
+import pty
 import shutil
 import subprocess
 import sys
+import termios
 import tempfile
 import time
 import unittest
@@ -194,6 +197,48 @@ class DecodeIntegrityTests(unittest.TestCase):
                                 '-show_entries', 'packet=pos', '-of', 'json', 'pipe:0'],
                                input=cls.data, capture_output=True, timeout=15)
         cls.positions = [int(p['pos']) for p in json.loads(probe.stdout)['packets'] if 'pos' in p]
+
+    def test_parallel_file_decodes_preserve_terminal_settings(self):
+        script = """
+import concurrent.futures, sys, termios, time
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import bench
+run = bench.subprocess.run
+def paced(command, **kwargs):
+    command = list(command)
+    at = command.index('-i')
+    command[at:at] = ['-re', '-t', '2']
+    kwargs['timeout'] = 8
+    return run(command, **kwargs)
+with patch.object(bench.subprocess, 'run', side_effect=paced):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(bench.decode, Path(sys.argv[2]))
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline and termios.tcgetattr(0)[3] & termios.ECHO:
+            time.sleep(.01)
+        second = pool.submit(bench.decode, Path(sys.argv[2]))
+        results = [first.result(), second.result()]
+assert all(frames and not error for frames, error in results), results
+"""
+        master, slave = pty.openpty()
+        try:
+            before = termios.tcgetattr(slave)
+            self.assertTrue(before[3] & termios.ECHO)
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / 'source.ts'
+                source.write_bytes(self.data)
+                result = subprocess.run(
+                    [sys.executable, '-c', script, str(Path(bench.__file__).parent), str(source)],
+                    stdin=slave, capture_output=True, timeout=10,
+                )
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+            self.assertEqual(termios.tcgetattr(slave), before,
+                             'Parallel decoders changed terminal input settings')
+        finally:
+            os.close(master)
+            os.close(slave)
 
     def capture_bytes(self, data, **kwargs):
         clock = HLSClock()

@@ -610,6 +610,7 @@ def decode(data, strict=False, stats=None):
     command = (
         [
             "ffmpeg",
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
