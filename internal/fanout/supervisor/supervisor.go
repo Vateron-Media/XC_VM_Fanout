@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -1208,6 +1209,7 @@ func (st *stream) startOnce(ctx context.Context, src Source) (Process, bool, err
 		return newWaitedProcess(proc, exited), confirmed, nil
 	}
 	st.markAdopted(false)
+	st.clearSegments()
 
 	cmd, fallback := st.commandFor(src)
 	launchedAt := st.sup.now()
@@ -1540,6 +1542,32 @@ func (st *stream) writePIDFile(pid int) {
 func (st *stream) clearPIDFile() {
 	if p := st.spec_().PIDPath; p != "" {
 		_ = os.Remove(p)
+	}
+}
+
+// clearSegments runs only before a fresh launch: ffmpeg cannot prune a previous
+// encoder's segments, while an adopted encoder still needs its live files.
+func (st *stream) clearSegments() {
+	p := st.spec_().PIDPath
+	if p == "" {
+		return
+	}
+	dir := filepath.Dir(p)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			dlog.Logf("monitor", "id=%s could not list segments in %s: %v", st.id, dir, err)
+		}
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, st.id+"_") || !strings.HasSuffix(name, ".ts") {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			dlog.Logf("monitor", "id=%s could not remove old segment %s: %v", st.id, name, err)
+		}
 	}
 }
 

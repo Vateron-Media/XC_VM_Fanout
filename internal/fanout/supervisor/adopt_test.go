@@ -151,6 +151,10 @@ func TestSuperviseAdoptsInsteadOfStartingASecondEncoder(t *testing.T) {
 	spec := baseSpec(dir)
 	spec.AdoptMatch = "/streams/5_"
 	writePID(t, spec.PIDPath, survivor)
+	segment := filepath.Join(dir, "5_14133.ts")
+	if err := os.WriteFile(segment, []byte("live segment"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := h.sup.Supervise("5", spec); err != nil {
 		t.Fatal(err)
@@ -166,6 +170,9 @@ func TestSuperviseAdoptsInsteadOfStartingASecondEncoder(t *testing.T) {
 	}
 	if n := h.launchCount(); n != 0 {
 		t.Errorf("launched %d encoder(s) alongside a healthy survivor; that is two on one source", n)
+	}
+	if _, err := os.Stat(segment); err != nil {
+		t.Errorf("adopting a live encoder removed its segment: %v", err)
 	}
 }
 
