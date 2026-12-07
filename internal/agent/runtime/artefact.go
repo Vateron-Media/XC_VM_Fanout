@@ -84,7 +84,13 @@ var (
 	ArtefactIdle = time.Minute
 	// ArtefactKeep is how long a download is left for its owner (root)
 	// before the agent removes it.
-	ArtefactKeep = 25 * time.Hour
+	ArtefactKeep       = 25 * time.Hour
+	artefactSweepEvery = time.Hour
+	openArtefactPart   = os.OpenFile
+	syncArtefactPart   = (*os.File).Sync
+	copyArtefactPart   = io.Copy
+	closeArtefactPart  = (*os.File).Close
+	artefactReadDir    = os.ReadDir
 )
 
 // Grant is an artefact grant, checked for shape.
@@ -230,7 +236,9 @@ func (st *State) hold(h HeldCmd) error {
 	defer st.mu.Unlock()
 	for _, k := range st.HeldCmds {
 		if k.CmdID == h.CmdID {
-			return nil // a redelivery: never downloaded twice
+			// The first save may have failed; a redelivery retries it without
+			// replacing any progress or outcome already held in memory.
+			return st.saveLocked()
 		}
 	}
 	st.HeldCmds = append(st.HeldCmds, h)
@@ -264,7 +272,8 @@ func (st *State) held() []HeldCmd {
 func (st *State) updateHeld(cmdID string, change func(*HeldCmd), drop bool) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	out := st.HeldCmds[:0]
+	before := st.HeldCmds
+	out := make([]HeldCmd, 0, len(before))
 	for _, k := range st.HeldCmds {
 		if k.CmdID == cmdID {
 			if drop {
@@ -275,7 +284,13 @@ func (st *State) updateHeld(cmdID string, change func(*HeldCmd), drop bool) erro
 		out = append(out, k)
 	}
 	st.HeldCmds = out
-	return st.saveLocked()
+	if err := st.saveLocked(); err != nil {
+		if drop {
+			st.HeldCmds = before
+		}
+		return err
+	}
+	return nil
 }
 
 func (a *Agent) artefactKicks() chan struct{} {
@@ -298,7 +313,7 @@ func (a *Agent) RunArtefacts(ctx context.Context) {
 	swept := time.Now()
 	for ctx.Err() == nil {
 		wait := a.artefactPass(ctx)
-		if time.Since(swept) >= time.Hour {
+		if time.Since(swept) >= artefactSweepEvery {
 			a.sweepArtefacts()
 			swept = time.Now()
 		}
@@ -332,6 +347,12 @@ func (a *Agent) artefactPass(ctx context.Context) time.Duration {
 		root := h.Type == "node.root"
 		if root && rootWaits {
 			continue
+		}
+		// Persist a failed initial hold, and any earlier outcome still only
+		// in memory, before advancing execution to this command.
+		if err := a.Client.State.Save(); err != nil {
+			a.logf("cluster: saving kept commands: %v", err)
+			return ArtefactPause
 		}
 		if h.Grant != nil && !h.Done {
 			if paused {
@@ -367,21 +388,18 @@ func (a *Agent) handOver(ctx context.Context, h HeldCmd) {
 	if h.Type == TypeArtefactFetch && h.Grant != nil {
 		// cluster:exec removes it once it placed or refused the video; a
 		// PHP that refused the command before reading it leaves it.
-		os.Remove(filepath.Join(a.ArtefactDir, h.CmdID))
+		logRuntimeError(a.Logf, "remove handed artefact "+h.CmdID, removeRuntimeFile(filepath.Join(a.ArtefactDir, h.CmdID)))
 	}
 	a.finishHeld(ctx, h, ok, result)
 }
 
-// finishHeld records a kept command's outcome, so it is never run twice,
-// and acks it.
+// finishHeld retains the outcome in memory even if its checkpoint cannot be
+// saved. Later passes retry persistence and the ACK without rerunning it.
 func (a *Agent) finishHeld(ctx context.Context, h HeldCmd, ok bool, result []byte) {
 	if len(result) > MaxResult {
 		result = result[:MaxResult]
 	}
 	h.Handed, h.OK, h.Result = true, ok, result
-	if err := a.Client.State.updateHeld(h.CmdID, func(k *HeldCmd) { *k = h }, false); err != nil {
-		a.logf("cluster: saving command %s: %v", h.CmdID, err)
-	}
 	a.ackHeld(ctx, h)
 }
 
@@ -389,6 +407,12 @@ func (a *Agent) finishHeld(ctx context.Context, h HeldCmd, ok bool, result []byt
 // MAIN has the ack, refused it for good, or the command is long expired.
 // It reports whether the command is gone.
 func (a *Agent) ackHeld(ctx context.Context, h HeldCmd) bool {
+	// This also retries a checkpoint that finishHeld could only retain in
+	// memory. MAIN must not forget a result before it is durable locally.
+	if err := a.Client.State.updateHeld(h.CmdID, func(k *HeldCmd) { *k = h }, false); err != nil {
+		a.logf("cluster: saving command %s: %v", h.CmdID, err)
+		return false
+	}
 	err := a.ack(ctx, h.CmdID, h.OK, h.Result)
 	if err != nil && ackAgain(err) && a.Client.MainNowMs()/1000 < h.Exp+int64(ArtefactKeep/time.Second) {
 		return false
@@ -398,6 +422,7 @@ func (a *Agent) ackHeld(ctx context.Context, h HeldCmd) bool {
 	}
 	if err := a.Client.State.updateHeld(h.CmdID, nil, true); err != nil {
 		a.logf("cluster: saving command %s: %v", h.CmdID, err)
+		return false
 	}
 	return true
 }
@@ -467,29 +492,39 @@ func (a *Agent) download(ctx context.Context, h HeldCmd) (ok bool, failed string
 		a.logf("cluster: artefact %s (command %s): %v", g.ID, h.CmdID, err)
 		return false, ""
 	}
-	os.Chmod(a.ArtefactDir, 0o700)
+	if err := chmodRuntimePath(a.ArtefactDir, 0o700); err != nil {
+		logRuntimeError(a.Logf, "chmod artefact directory", err)
+		return false, ""
+	}
 	part := filepath.Join(a.ArtefactDir, "."+h.CmdID+".part")
-	f, err := os.OpenFile(part, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	f, err := openArtefactPart(part, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		a.logf("cluster: artefact %s (command %s): %v", g.ID, h.CmdID, err)
 		return false, ""
 	}
 	give := func(reason string) (bool, string) {
-		f.Close()
-		os.Remove(part)
+		a.closeResource(f, "close artefact part")
+		logRuntimeError(a.Logf, "remove artefact part", removeRuntimeFile(part))
 		a.logf("cluster: artefact %s (command %s): %s; not run", g.ID, h.CmdID, reason)
 		return false, reason
 	}
 	fi, err := f.Stat()
-	if err != nil || f.Chmod(0o600) != nil {
-		f.Close()
+	if err != nil {
+		logRuntimeError(a.Logf, "stat artefact part", err)
+		a.closeResource(f, "close artefact part")
+		return false, ""
+	}
+	if err := f.Chmod(0o600); err != nil {
+		logRuntimeError(a.Logf, "chmod artefact part", err)
+		a.closeResource(f, "close artefact part")
 		return false, ""
 	}
 	off := fi.Size()
 	if off > g.Size {
 		// Longer than the grant: started over.
 		if err := f.Truncate(0); err != nil {
-			f.Close()
+			logRuntimeError(a.Logf, "truncate artefact part", err)
+			a.closeResource(f, "close artefact part")
 			return false, ""
 		}
 		off = 0
@@ -510,7 +545,7 @@ func (a *Agent) download(ctx context.Context, h HeldCmd) (ok bool, failed string
 		if err == nil {
 			if _, err := f.WriteAt(data, off); err != nil {
 				a.logf("cluster: artefact %s (command %s): writing the download: %v", g.ID, h.CmdID, err)
-				f.Close()
+				a.closeResource(f, "close artefact part")
 				return false, ""
 			}
 			off += int64(len(data))
@@ -518,7 +553,7 @@ func (a *Agent) download(ctx context.Context, h HeldCmd) (ok bool, failed string
 			continue
 		}
 		if ctx.Err() != nil {
-			f.Close()
+			a.closeResource(f, "close artefact part")
 			return false, ""
 		}
 		var d *Denial
@@ -527,21 +562,21 @@ func (a *Agent) download(ctx context.Context, h HeldCmd) (ok bool, failed string
 		case errors.Is(err, errBadReply):
 			return give(fail("bad reply"))
 		case errors.Is(err, ErrNoEpoch):
-			f.Close()
+			a.closeResource(f, "close artefact part")
 			return false, ""
 		case laneRefusal(err) != nil:
 			// MAIN's bulk lane is busy, not failing: counted, never logged.
 			a.busyRefusals.Add(1)
 			w, _ := busyWait(err)
 			if !sleep(ctx, w) {
-				f.Close()
+				a.closeResource(f, "close artefact part")
 				return false, ""
 			}
 			continue
 		case errors.As(err, &d):
 			if w, busy := busyWait(err); busy {
 				if !sleep(ctx, w) {
-					f.Close()
+					a.closeResource(f, "close artefact part")
 					return false, ""
 				}
 				continue
@@ -551,7 +586,7 @@ func (a *Agent) download(ctx context.Context, h HeldCmd) (ok bool, failed string
 					a.Client.setMainTime(d.MainTimeMs)
 				}
 				if !sleep(ctx, w) {
-					f.Close()
+					a.closeResource(f, "close artefact part")
 					return false, ""
 				}
 				continue
@@ -563,7 +598,7 @@ func (a *Agent) download(ctx context.Context, h HeldCmd) (ok bool, failed string
 				// As for any op: resumed once the node is active and its
 				// session works again, while the grant lives.
 				a.logf("cluster: artefact %s (command %s): %v; resumed later", g.ID, h.CmdID, err)
-				f.Close()
+				a.closeResource(f, "close artefact part")
 				return false, ""
 			}
 		case errors.As(err, &ne) && ne.Timeout():
@@ -571,38 +606,41 @@ func (a *Agent) download(ctx context.Context, h HeldCmd) (ok bool, failed string
 			// rest of this download.
 			if half := max(ArtefactChunkMin, chunk/2); half < chunk {
 				chunk = half
-				a.Client.State.updateHeld(h.CmdID, func(k *HeldCmd) { k.Chunk = chunk }, false)
+				logRuntimeError(a.Logf, "save artefact chunk size", a.Client.State.updateHeld(h.CmdID, func(k *HeldCmd) { k.Chunk = chunk }, false))
 			}
 		}
 		// A transport error, an unsigned 429, 502 or 504, 503 DB.
 		a.logf("cluster: artefact %s (command %s): %v (again in %s)", g.ID, h.CmdID, err, backoff)
 		if !sleep(ctx, backoff) {
-			f.Close()
+			a.closeResource(f, "close artefact part")
 			return false, ""
 		}
 		backoff = min(backoff*2, ArtefactRetryMax)
 	}
 	// Our own check, before anything runs the command.
-	if err := f.Sync(); err != nil {
-		f.Close()
+	if err := syncArtefactPart(f); err != nil {
+		logRuntimeError(a.Logf, "sync artefact part", err)
+		a.closeResource(f, "close artefact part")
 		return false, ""
 	}
 	sum := sha256.New()
-	n, err := io.Copy(sum, io.NewSectionReader(f, 0, g.Size+1))
+	n, err := copyArtefactPart(sum, io.NewSectionReader(f, 0, g.Size+1))
 	if err != nil {
-		f.Close()
+		logRuntimeError(a.Logf, "verify artefact part", err)
+		a.closeResource(f, "close artefact part")
 		return false, ""
 	}
 	switch {
 	case n != g.Size:
 		return give("artefact refused: " + g.ID + " (" + g.Name + "): size mismatch")
 	case hex.EncodeToString(sum.Sum(nil)) != g.SHA256:
-		f.Close()
-		os.Remove(part)
+		a.closeResource(f, "close artefact part")
+		logRuntimeError(a.Logf, "remove artefact part", removeRuntimeFile(part))
 		a.logf("cluster: artefact %s: sha256 mismatch (command %s); not run", g.ID, h.CmdID)
 		return false, "artefact refused: " + g.ID + " (" + g.Name + "): sha256 mismatch"
 	}
-	if err := f.Close(); err != nil {
+	if err := closeArtefactPart(f); err != nil {
+		logRuntimeError(a.Logf, "close verified artefact part", err)
 		return false, ""
 	}
 	final := filepath.Join(a.ArtefactDir, h.CmdID)
@@ -610,10 +648,13 @@ func (a *Agent) download(ctx context.Context, h HeldCmd) (ok bool, failed string
 		a.logf("cluster: artefact %s (command %s): %v", g.ID, h.CmdID, err)
 		return false, ""
 	}
-	os.Chmod(final, 0o600)
-	if d, err := os.Open(a.ArtefactDir); err == nil {
-		d.Sync()
-		d.Close()
+	if err := chmodRuntimePath(final, 0o600); err != nil {
+		logRuntimeError(a.Logf, "chmod installed artefact", err)
+		return false, ""
+	}
+	if err := syncDir(a.ArtefactDir); err != nil {
+		logRuntimeError(a.Logf, "sync artefact directory", err)
+		return false, ""
 	}
 	if err := a.Client.State.updateHeld(h.CmdID, func(k *HeldCmd) { k.Done = true }, false); err != nil {
 		a.logf("cluster: saving command %s: %v", h.CmdID, err)
@@ -629,7 +670,7 @@ func (a *Agent) sweepArtefacts() {
 	if a.ArtefactDir == "" {
 		return
 	}
-	entries, err := os.ReadDir(a.ArtefactDir)
+	entries, err := artefactReadDir(a.ArtefactDir)
 	if err != nil {
 		return
 	}
@@ -651,7 +692,7 @@ func (a *Agent) sweepArtefacts() {
 		}
 		part := strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".part")
 		if part || time.Since(info.ModTime()) >= ArtefactKeep {
-			os.RemoveAll(filepath.Join(a.ArtefactDir, name))
+			logRuntimeError(a.Logf, "remove expired artefact "+name, removeRuntimeTree(filepath.Join(a.ArtefactDir, name)))
 		}
 	}
 }

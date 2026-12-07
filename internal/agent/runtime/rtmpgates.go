@@ -146,6 +146,9 @@ func (a *Agent) floodTick(ip string) {
 	now := time.Now().Unix()
 	b, err := os.ReadFile(ipFile)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			a.logFailure("read RTMP flood counter "+ipFile, err)
+		}
 		a.floodWrite(ipFile, 0, now) // first sighting: requests 0
 		return
 	}
@@ -153,7 +156,8 @@ func (a *Agent) floodTick(ip string) {
 		Requests    int64 `json:"requests"`
 		LastRequest int64 `json:"last_request"`
 	}
-	if json.Unmarshal(b, &row) != nil {
+	if err := json.Unmarshal(b, &row); err != nil {
+		a.logFailure("decode RTMP flood counter "+ipFile, err)
 		a.floodWrite(ipFile, 0, now)
 		return
 	}
@@ -165,19 +169,35 @@ func (a *Agent) floodTick(ip string) {
 			return
 		}
 		// requests >= flood_limit → block
+		reported := true
 		if !a.blockedIPs()[ip] {
-			_ = spoolP0(a.SpoolDir, []map[string]any{{"type": "security.block_ip", "d": map[string]any{"ip": ip, "reason": "FLOOD ATTACK"}}})
+			if err := spoolP0(a.SpoolDir, []map[string]any{{"type": "security.block_ip", "d": map[string]any{"ip": ip, "reason": "FLOOD ATTACK"}}}); err != nil {
+				a.logFailure("spool RTMP flood block for "+ip, err)
+				reported = false
+			}
 		}
-		_ = os.WriteFile(filepath.Join(a.FloodDir, "block_"+ip), nil, 0o640)
-		_ = os.Remove(ipFile)
+		marker := filepath.Join(a.FloodDir, "block_"+ip)
+		if err := os.WriteFile(marker, nil, 0o640); err != nil {
+			a.logFailure("write RTMP block marker "+marker, err)
+			return
+		}
+		if reported {
+			if err := apiRemove(ipFile); err != nil && !os.IsNotExist(err) {
+				a.logFailure("remove RTMP flood counter "+ipFile, err)
+			}
+		}
 		return
 	}
 	a.floodWrite(ipFile, 0, now) // window expired: reset to requests 0
 }
 
 func (a *Agent) floodWrite(ipFile string, requests, last int64) {
-	b, _ := json.Marshal(map[string]any{"requests": requests, "last_request": last})
-	_ = writeFile(ipFile, b, fileWrite{perm: 0o640}) // random temp → safe under concurrency
+	b, err := apiMarshal(map[string]any{"requests": requests, "last_request": last})
+	if err != nil {
+		a.logFailure("encode RTMP flood counter "+ipFile, err)
+		return
+	}
+	a.logFailure("write RTMP flood counter "+ipFile, writeFile(ipFile, b, fileWrite{perm: 0o640}))
 }
 
 func floodStr(data map[string]any, key string) string {

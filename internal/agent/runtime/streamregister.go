@@ -7,7 +7,6 @@ package clusteragent
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -117,10 +116,14 @@ func resolveSpec(spec json.RawMessage, n agentNode, ingestSock string) ([]byte, 
 	return []byte(s), nil
 }
 
+var streamRequest = http.NewRequestWithContext
+var marshalStreamRegistration = json.Marshal
+
 // randHex16 is a fresh 16-byte value, hex-encoded — an HLS key or IV.
+
 func randHex16() (string, error) {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	if _, err := randomBytes(b[:]); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
@@ -129,11 +132,14 @@ func randHex16() (string, error) {
 // registerIngest registers an ingest socket for the stream with the local
 // fanout (PUT /ingest/<id>, which also sets the HLS key/IV) and returns the
 // socket path — the encoder's tee target, resolving {ingest_sock}.
-func (a *Agent) registerIngest(ctx context.Context, id int64, keyHex, ivHex string) (string, error) {
-	body, _ := json.Marshal(map[string]string{"key": keyHex, "iv": ivHex})
+func (a *Agent) registerIngest(ctx context.Context, id int64, keyHex, ivHex string) (socket string, err error) {
+	body, err := apiMarshal(map[string]string{"key": keyHex, "iv": ivHex})
+	if err != nil {
+		return "", runtimeError("encode ingest registration", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://fanout/ingest/"+strconv.FormatInt(id, 10), bytes.NewReader(body))
+	req, err := streamRequest(ctx, http.MethodPut, "http://fanout/ingest/"+strconv.FormatInt(id, 10), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -142,7 +148,7 @@ func (a *Agent) registerIngest(ctx context.Context, id int64, keyHex, ivHex stri
 	if err != nil {
 		return "", err
 	}
-	defer res.Body.Close()
+	defer func() { err = joinIOErrors(err, closeRuntimeResource(res.Body, "close fanout control response")) }()
 	if res.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("clusteragent: fanout PUT /ingest/%d: HTTP %d", id, res.StatusCode)
 	}
@@ -169,7 +175,9 @@ func (a *Agent) superviseStream(ctx context.Context, id int64, spec json.RawMess
 	var enc struct {
 		Encrypt bool `json:"encrypt"`
 	}
-	_ = json.Unmarshal(spec, &enc)
+	if err := json.Unmarshal(spec, &enc); err != nil {
+		return runtimeError("decode transcode encryption settings", err)
+	}
 	var keyHex, ivHex string
 	if enc.Encrypt {
 		var err error
@@ -200,14 +208,14 @@ func (a *Agent) unsuperviseStream(ctx context.Context, id int64) error {
 	return a.fanoutMonitorCall(ctx, http.MethodDelete, id, nil)
 }
 
-func (a *Agent) fanoutMonitorCall(ctx context.Context, method string, id int64, body []byte) error {
+func (a *Agent) fanoutMonitorCall(ctx context.Context, method string, id int64, body []byte) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var r io.Reader
 	if body != nil {
 		r = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://fanout/monitor/"+strconv.FormatInt(id, 10), r)
+	req, err := streamRequest(ctx, method, "http://fanout/monitor/"+strconv.FormatInt(id, 10), r)
 	if err != nil {
 		return err
 	}
@@ -218,7 +226,7 @@ func (a *Agent) fanoutMonitorCall(ctx context.Context, method string, id int64, 
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
+	defer func() { err = joinIOErrors(err, closeRuntimeResource(res.Body, "close fanout control response")) }()
 	switch res.StatusCode {
 	case http.StatusNoContent, http.StatusOK:
 		return nil
@@ -292,7 +300,7 @@ func (a *Agent) registerStream(ctx context.Context, id int64, b streamRegisterBo
 	if a.FanoutCtl == "" {
 		return nil
 	}
-	body, err := json.Marshal(b)
+	body, err := marshalStreamRegistration(b)
 	if err != nil {
 		return err
 	}
@@ -469,10 +477,10 @@ func (a *Agent) seedHeldProxies(ctx context.Context) {
 
 // fanoutRegisteredIDs is the ids the fanout currently holds a pull config for
 // (GET /streams). Used by the reconcile to clear stale registrations.
-func (a *Agent) fanoutRegisteredIDs(ctx context.Context) ([]string, error) {
+func (a *Agent) fanoutRegisteredIDs(ctx context.Context) (ids []string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://fanout/streams", nil)
+	req, err := streamRequest(ctx, http.MethodGet, "http://fanout/streams", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -480,7 +488,7 @@ func (a *Agent) fanoutRegisteredIDs(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
+	defer func() { err = joinIOErrors(err, closeRuntimeResource(res.Body, "close fanout control response")) }()
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("clusteragent: fanout GET /streams: HTTP %d", res.StatusCode)
 	}
@@ -499,23 +507,29 @@ func (a *Agent) fanoutRegisteredIDs(ctx context.Context) ([]string, error) {
 func (a *Agent) fanoutStreamStatus(ctx context.Context, id string) (running, hasData, ok bool) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://fanout/streams/"+id, nil)
+	req, err := streamRequest(ctx, http.MethodGet, "http://fanout/streams/"+id, nil)
 	if err != nil {
+		a.logFailure("read fanout status for "+id, err)
 		return false, false, false
 	}
 	res, err := fanoutClient(a.FanoutCtl).Do(req)
 	if err != nil {
+		a.logFailure("read fanout status for "+id, err)
 		return false, false, false
 	}
-	defer res.Body.Close()
+	defer a.closeResource(res.Body, "close fanout stream status")
 	if res.StatusCode != http.StatusOK {
+		if res.StatusCode != http.StatusNotFound {
+			a.logFailure("read fanout status for "+id, fmt.Errorf("HTTP %d", res.StatusCode))
+		}
 		return false, false, false
 	}
 	var s struct {
 		Running bool `json:"running"`
 		HasData bool `json:"has_data"`
 	}
-	if json.NewDecoder(res.Body).Decode(&s) != nil {
+	if err := json.NewDecoder(res.Body).Decode(&s); err != nil {
+		a.logFailure("decode fanout status for "+id, err)
 		return false, false, false
 	}
 	return s.Running, s.HasData, true
@@ -527,18 +541,17 @@ func (a *Agent) fanoutStreamStatus(ctx context.Context, id string) (running, has
 func (a *Agent) fanoutEnsure(ctx context.Context, id string) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://fanout/streams/"+id+"/ensure", nil)
+	req, err := streamRequest(ctx, http.MethodPost, "http://fanout/streams/"+id+"/ensure", nil)
 	if err != nil {
+		a.logFailure("build fanout ensure request for "+id, err)
 		return
 	}
 	res, err := fanoutClient(a.FanoutCtl).Do(req)
 	if err != nil {
-		if a.Logf != nil {
-			a.Logf("rtmp: fanout ensure %s: %v", id, err)
-		}
+		a.logFailure("ensure fanout stream "+id, err)
 		return
 	}
-	res.Body.Close()
+	a.closeResource(res.Body, "close fanout ensure response")
 }
 
 // reconcileFanout converges the fanout's registered set to exactly the held
@@ -618,14 +631,14 @@ func (a *Agent) unseedFanoutRecord(id int64) {
 	}
 }
 
-func (a *Agent) fanoutStreamCall(ctx context.Context, method string, id int64, body []byte) error {
+func (a *Agent) fanoutStreamCall(ctx context.Context, method string, id int64, body []byte) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var r io.Reader
 	if body != nil {
 		r = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://fanout/streams/"+strconv.FormatInt(id, 10), r)
+	req, err := streamRequest(ctx, method, "http://fanout/streams/"+strconv.FormatInt(id, 10), r)
 	if err != nil {
 		return err
 	}
@@ -636,7 +649,7 @@ func (a *Agent) fanoutStreamCall(ctx context.Context, method string, id int64, b
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
+	defer func() { err = joinIOErrors(err, closeRuntimeResource(res.Body, "close fanout stream response")) }()
 	switch res.StatusCode {
 	case http.StatusNoContent, http.StatusOK:
 		return nil

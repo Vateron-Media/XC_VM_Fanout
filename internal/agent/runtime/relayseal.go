@@ -43,6 +43,10 @@ const (
 
 var relayAAD = []byte("xcvm relay v1")
 
+// Constructors stay replaceable so failures can be exercised without changing process crypto settings.
+var relayNewGCM = cipher.NewGCM
+var relayRandom = rand.Read
+
 func relaySealContext(parent, stream int64) string {
 	return fmt.Sprintf("relay|%d|%d", parent, stream)
 }
@@ -72,7 +76,7 @@ func (p *RelayProxy) sealKey(sid int64, context string) (key []byte, sealed stri
 		return nil, "", fmt.Errorf("no box key for server %d", sid)
 	}
 	key = make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
+	if _, err := relayRandom(key); err != nil {
 		return nil, "", err
 	}
 	b, err := cc.Seal(pub, relaySealPurpose, context, key)
@@ -89,7 +93,7 @@ func copyRelayFrames(w io.Writer, r io.Reader, key []byte) error {
 	if err != nil {
 		return err
 	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := relayNewGCM(block)
 	if err != nil {
 		return err
 	}
@@ -138,7 +142,7 @@ func writeRelayFrames(w io.Writer, plaintext, key []byte) error {
 	if err != nil {
 		return err
 	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := relayNewGCM(block)
 	if err != nil {
 		return err
 	}
@@ -175,7 +179,7 @@ func streamRelaySealed(w io.Writer, r io.Reader, key []byte) error {
 	if err != nil {
 		return err
 	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := relayNewGCM(block)
 	if err != nil {
 		return err
 	}

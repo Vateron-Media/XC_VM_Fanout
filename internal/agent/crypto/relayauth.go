@@ -23,6 +23,8 @@ import (
 const RelayWindowMs = 90000
 
 var relayAuthRe = regexp.MustCompile(`^([1-9][0-9]{12,15})\.([0-9a-f]{32})\.([A-Za-z0-9_-]{86})$`)
+var parseRelayTimestamp = strconv.ParseInt
+var decodeRelayNonce = hex.DecodeString
 
 // RelayAuthMessage is what the child signs.
 func RelayAuthMessage(ticketWire, method, target string, tsMs int64, nonce []byte) ([]byte, error) {
@@ -58,11 +60,14 @@ func VerifyRelayAuth(childPub []byte, header, ticketWire, method, target string,
 	if m == nil {
 		return 0, nil, false
 	}
-	ts, err := strconv.ParseInt(m[1], 10, 64)
+	ts, err := parseRelayTimestamp(m[1], 10, 64)
 	if err != nil {
 		return 0, nil, false
 	}
-	nonce, _ := hex.DecodeString(m[2])
+	nonce, err := decodeRelayNonce(m[2])
+	if err != nil {
+		return 0, nil, false
+	}
 	sig, err := base64.RawURLEncoding.DecodeString(m[3])
 	if err != nil || ts-nowMs > RelayWindowMs || nowMs-ts > RelayWindowMs {
 		return 0, nil, false

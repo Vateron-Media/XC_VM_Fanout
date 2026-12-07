@@ -3,7 +3,6 @@ package clusteragent
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -136,16 +135,21 @@ type routeNode struct {
 // making one the first time (32 random bytes, base64url). A key an older
 // agent kept in relay.key itself is taken over, so the encoders' URLs survive
 // the upgrade. It publishes nothing: see publishRelayKey.
+var relayKeyWrite = writeFileMode
+
 func LoadRelayKey(dir string) (string, error) {
 	store := filepath.Join(dir, RelayKeyStore)
 	for _, path := range []string{store, filepath.Join(dir, RelayKeyFile)} {
 		b, err := os.ReadFile(path)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			return "", runtimeError("read relay key", err)
 		}
 		if k := strings.TrimSpace(string(b)); len(k) >= 22 && len(k) <= 64 && validKey(k) {
 			if path != store {
-				if err := writeFileMode(store, []byte(k+"\n"), 0o600); err != nil {
+				if err := relayKeyWrite(store, []byte(k+"\n"), 0o600); err != nil {
 					return "", err
 				}
 			}
@@ -153,11 +157,11 @@ func LoadRelayKey(dir string) (string, error) {
 		}
 	}
 	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
+	if _, err := relayRandom(raw); err != nil {
 		return "", err
 	}
 	k := base64.RawURLEncoding.EncodeToString(raw)
-	if err := writeFileMode(store, []byte(k+"\n"), 0o600); err != nil {
+	if err := relayKeyWrite(store, []byte(k+"\n"), 0o600); err != nil {
 		return "", err
 	}
 	return k, nil
@@ -270,6 +274,8 @@ func (a *Agent) RelayReport(now time.Time) map[string]any {
 	return map[string]any{"bound": false, "since_ms": s.downSince.UnixMilli(), "failures": s.failures, "error": s.err}
 }
 
+var relayListen = net.Listen
+
 // ServeRelayProxy listens on addr until ctx ends. The key is published
 // (relay.key) only while the listener is bound, and withdrawn before it is
 // closed. A bind that fails (the port taken, by anyone) is retried with
@@ -278,6 +284,7 @@ func (a *Agent) RelayReport(now time.Time) map[string]any {
 // URLs stay unavailable meanwhile, and every heartbeat tells MAIN so
 // (RelayReport). It returns nil once ctx ends, and an error only when the key
 // cannot be kept or published.
+
 func (a *Agent) ServeRelayProxy(ctx context.Context, addr, keyDir string) error {
 	k, err := LoadRelayKey(keyDir)
 	if err != nil {
@@ -297,7 +304,7 @@ func (a *Agent) ServeRelayProxy(ctx context.Context, addr, keyDir string) error 
 		return true
 	}
 	for ctx.Err() == nil {
-		l, err := net.Listen("tcp", addr)
+		l, err := relayListen("tcp", addr)
 		if err != nil {
 			failures++
 			a.relayBind.down(time.Now(), failures, err)
@@ -315,24 +322,27 @@ func (a *Agent) ServeRelayProxy(ctx context.Context, addr, keyDir string) error 
 		delay, failures = RelayBindRetryMin, 0
 		a.relayBind.up()
 		if err := publishRelayKey(keyDir, k); err != nil {
-			l.Close()
+			closeErr := closeRuntimeResource(l, "close unpublished relay listener")
 			withdrawRelayKey(keyDir)
-			return err
+			return errors.Join(runtimeError("publish relay key", err), closeErr)
 		}
 		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 		served := make(chan struct{})
+		stopped := make(chan struct{})
 		go func() {
+			defer close(stopped)
 			select {
 			case <-ctx.Done():
 				// The key goes first: PHP stops building URLs to a port that
 				// is about to be free for anyone to bind.
 				withdrawRelayKey(keyDir)
-				srv.Close()
+				a.logFailure("close relay server", closeRuntimeResource(srv, "close relay server"))
 			case <-served:
 			}
 		}()
 		err = srv.Serve(l)
 		close(served)
+		<-stopped
 		withdrawRelayKey(keyDir)
 		if ctx.Err() != nil {
 			return nil
@@ -418,7 +428,7 @@ func (p *RelayProxy) relay(w http.ResponseWriter, r *http.Request, id int64, pre
 		http.Error(w, "upstream", http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
+	defer p.a.closeResource(resp.Body, "close relay upstream response")
 	if resp.StatusCode != http.StatusOK {
 		a.logf("cluster: relay: stream %d: server %d answered %d", id, parent, resp.StatusCode)
 		http.Error(w, "upstream refused", http.StatusBadGateway)
@@ -434,7 +444,7 @@ func (p *RelayProxy) relay(w http.ResponseWriter, r *http.Request, id int64, pre
 	}
 	w.WriteHeader(http.StatusOK)
 	if key == nil {
-		flushCopy(w, resp.Body)
+		p.a.logFailure("copy upstream relay stream", flushCopy(w, resp.Body))
 		return
 	}
 	if err := copyRelayFrames(w, resp.Body, key); err != nil {
@@ -446,7 +456,7 @@ func (p *RelayProxy) relay(w http.ResponseWriter, r *http.Request, id int64, pre
 // a file chunk's digest must name.
 func (p *RelayProxy) upstream(ctx context.Context, base, target, ticketHeader, authHeader, wire string) (resp *http.Response, nonce []byte, err error) {
 	nonce = make([]byte, 16)
-	if _, err := rand.Read(nonce); err != nil {
+	if _, err := relayRandom(nonce); err != nil {
 		return nil, nil, err
 	}
 	auth, err := cc.RelayAuthHeader(p.a.Client.State.SignKey(), wire, http.MethodGet, target, p.a.Client.MainNowMs(), nonce)
@@ -541,7 +551,10 @@ func (p *RelayProxy) xfile(w http.ResponseWriter, r *http.Request, ref string) {
 	} else {
 		w.WriteHeader(http.StatusOK)
 	}
-	at := first
+	p.copyXfile(w, body, start, end, first, c)
+}
+
+func (p *RelayProxy) copyXfile(w http.ResponseWriter, body []byte, start, end, at int64, c *chunkReader) {
 	for pos := start; pos <= end; {
 		lo := pos - at
 		hi := min(int64(len(body)), end-at+1)
@@ -556,9 +569,10 @@ func (p *RelayProxy) xfile(w http.ResponseWriter, r *http.Request, ref string) {
 			break
 		}
 		at += int64(len(body))
+		var err error
 		if body, err = c.fetch(at); err != nil {
 			// The headers are gone: the reader sees a short body.
-			a.logf("cluster: xfile: %s from server %d at %d: %v", ref, owner, at, err)
+			p.a.logf("cluster: xfile: %s from server %d at %d: %v", c.ref, c.owner, at, err)
 			panic(http.ErrAbortHandler)
 		}
 	}
@@ -636,9 +650,11 @@ func (c *chunkReader) fetchOnce(off int64) (body []byte, after time.Duration, er
 	if err != nil {
 		return nil, -1, err
 	}
-	defer resp.Body.Close()
+	defer c.p.a.closeResource(resp.Body, "close upstream file chunk")
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)); err != nil {
+			return nil, -1, runtimeError("read busy owner response", err)
+		}
 		after = 0
 		if s, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && s > 0 {
 			after = time.Duration(s) * time.Second
@@ -779,21 +795,24 @@ func parseRange(h string) (byteRange, bool, bool) {
 }
 
 // flushCopy copies a relay's body, flushing as it goes.
-func flushCopy(w http.ResponseWriter, body io.Reader) {
+func flushCopy(w http.ResponseWriter, body io.Reader) error {
 	f, _ := w.(http.Flusher)
 	buf := make([]byte, 64<<10)
 	for {
 		n, err := body.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				return
+				return runtimeError("write relay body", werr)
 			}
 			if f != nil {
 				f.Flush()
 			}
 		}
 		if err != nil {
-			return
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return runtimeError("read relay body", err)
 		}
 	}
 }
@@ -845,7 +864,7 @@ func (p *RelayProxy) serverRoutes() (*serverRoutes, error) {
 	name := filepath.Join(p.a.ReplicaDir, "servers.json")
 	fi, err := os.Stat(name)
 	if err != nil {
-		return nil, errors.New("no servers section")
+		return nil, runtimeError("stat servers section", err)
 	}
 	if p.routes != nil && fi.ModTime().Equal(p.modAt) && time.Since(p.routeAt) < time.Minute {
 		return p.routes, nil

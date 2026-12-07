@@ -151,11 +151,19 @@ var MainDigestN1Every = 10 * time.Minute
 // writeMainDigestN1 writes MAIN's report when it changed, or when the last
 // write is MainDigestN1Every old: {"owners": [...], "at_ms": <unix ms>}.
 func (a *Agent) writeMainDigestN1(last *string, lastAt *time.Time, now time.Time) {
-	owners, _ := json.Marshal(a.DigestN1Report(now))
+	owners, err := apiMarshal(a.DigestN1Report(now))
+	if err != nil {
+		a.logFailure("encode MAIN digest owners", err)
+		return
+	}
 	if string(owners) == *last && now.Sub(*lastAt) < MainDigestN1Every {
 		return
 	}
-	doc, _ := json.Marshal(map[string]any{"owners": json.RawMessage(owners), "at_ms": now.UnixMilli()})
+	doc, err := apiMarshal(map[string]any{"owners": json.RawMessage(owners), "at_ms": now.UnixMilli()})
+	if err != nil {
+		a.logFailure("encode MAIN digest report", err)
+		return
+	}
 	if err := writeFile(filepath.Join(filepath.Dir(a.MainIdentityPath), MainDigestN1File), doc, fileWrite{perm: 0o644}); err != nil {
 		a.logf("cluster: %s: %v", MainDigestN1File, err)
 		return
@@ -168,8 +176,13 @@ func (a *Agent) writeMainDigestN1(last *string, lastAt *time.Time, now time.Time
 // one).
 func (a *Agent) RunMain(ctx context.Context) error {
 	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
+	identityDone := make(chan struct{})
+	defer func() {
+		cancel(nil)
+		<-identityDone
+	}()
 	go func() {
+		defer close(identityDone)
 		t := time.NewTicker(MainIdentityEvery)
 		defer t.Stop()
 		var reported string

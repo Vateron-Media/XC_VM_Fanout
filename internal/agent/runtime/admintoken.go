@@ -110,6 +110,7 @@ func parseViewerKeys(policyJSON []byte) (keys viewertoken.Keys, acceptLegacy, su
 		for _, k := range list {
 			v, err := hex.DecodeString(k.Hex)
 			if err != nil {
+				logRuntimeError(nil, "decode viewer token key", err)
 				continue
 			}
 			var until int64

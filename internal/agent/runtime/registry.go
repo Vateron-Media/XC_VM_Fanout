@@ -125,7 +125,7 @@ func NewRegistry(snap string, emit func([]map[string]any) error, logf func(strin
 	r.reset()
 	if b, err := os.ReadFile(snap); err == nil {
 		var saved map[string]map[string]any
-		if json.Unmarshal(b, &saved) == nil {
+		if err := json.Unmarshal(b, &saved); err == nil {
 			for k, v := range saved {
 				if connUUID.MatchString(k) && !endedTS(v) {
 					r.conns[k] = v
@@ -134,7 +134,11 @@ func NewRegistry(snap string, emit func([]map[string]any) error, logf func(strin
 					r.readAt[k] = r.now()
 				}
 			}
+		} else {
+			logRuntimeError(logf, "decode registry snapshot "+snap, err)
 		}
+	} else if !os.IsNotExist(err) {
+		logRuntimeError(logf, "read registry snapshot "+snap, err)
 	}
 	return r
 }
@@ -163,7 +167,7 @@ func (r *Registry) put(uuid string, rec map[string]any) error {
 			rec["retire_token"] = previous
 		} else {
 			var value [16]byte
-			if _, err := cryptorand.Read(value[:]); err != nil {
+			if _, err := registryRandom(value[:]); err != nil {
 				r.mu.Unlock()
 				return err
 			}
@@ -280,9 +284,14 @@ func (r *Registry) Get(uuid string) map[string]any {
 	return clone(r.conns[uuid])
 }
 
+var registryRandom = cryptorand.Read
+
 // Touch refreshes hls_last_read and returns the record.
 func (r *Registry) Touch(uuid string, lastRead any) (map[string]any, error) {
-	rec := r.Get(uuid)
+	return r.touchRead(uuid, lastRead, r.Get(uuid))
+}
+
+func (r *Registry) touchRead(uuid string, lastRead any, rec map[string]any) (map[string]any, error) {
 	if rec == nil {
 		return nil, nil
 	}
@@ -551,10 +560,16 @@ func intOf(v any) int64 {
 	case int64:
 		return n
 	case json.Number:
-		i, _ := n.Int64()
+		i, err := n.Int64()
+		if err != nil {
+			return 0
+		}
 		return i
 	case string:
-		i, _ := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		if err != nil {
+			return 0
+		}
 		return i
 	case bool:
 		if n {
@@ -630,12 +645,19 @@ func (r *Registry) Save() error {
 		return nil
 	}
 	b, err := json.Marshal(r.conns)
+	if err != nil {
+		r.mu.Unlock()
+		return runtimeError("encode registry snapshot", err)
+	}
 	r.dirty = false
 	r.mu.Unlock()
-	if err != nil {
-		return err
+	if err := writeFile(r.snap, b, fileWrite{perm: 0o640}); err != nil {
+		r.mu.Lock()
+		r.dirty = true // A failed snapshot must be retried, including after a concurrent update.
+		r.mu.Unlock()
+		return runtimeError("write registry snapshot", err)
 	}
-	return writeFile(r.snap, b, fileWrite{perm: 0o640})
+	return nil
 }
 
 func sameBut(a, b map[string]any, except string) bool {
@@ -743,7 +765,7 @@ func (r *Registry) connHandler(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(rec)
+		r.writeJSON(w, rec)
 	}
 	switch {
 	case req.Method == http.MethodPost && path == "find":
@@ -773,7 +795,7 @@ func (r *Registry) connHandler(w http.ResponseWriter, req *http.Request) {
 			ids = append(ids, strconv.FormatInt(int64(f), 10))
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"counts": r.Counts(ids)})
+		r.writeJSON(w, map[string]any{"counts": r.Counts(ids)})
 	case req.Method == http.MethodPost && path == "seed":
 		raw, _ := body["records"].([]any)
 		records := make([]map[string]any, 0, len(raw))
@@ -784,7 +806,7 @@ func (r *Registry) connHandler(w http.ResponseWriter, req *http.Request) {
 		}
 		reset, _ := body["reset"].(bool)
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"seeded": r.Seed(records, reset)})
+		r.writeJSON(w, map[string]any{"seeded": r.Seed(records, reset)})
 	case req.Method == http.MethodPost && strings.HasSuffix(path, "/close") && connUUID.MatchString(strings.TrimSuffix(path, "/close")):
 		// A close the node's PHP made in MAIN's store itself (its reaper, its
 		// own kick): the registry follows, with no event.
@@ -804,7 +826,7 @@ func (r *Registry) connHandler(w http.ResponseWriter, req *http.Request) {
 				// Refused: nothing is stored and no event goes to MAIN.
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusForbidden)
-				json.NewEncoder(w).Encode(map[string]any{"admit": false, "reason": reason})
+				r.writeJSON(w, map[string]any{"admit": false, "reason": reason})
 				return
 			}
 		}
@@ -820,5 +842,17 @@ func (r *Registry) connHandler(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		http.Error(w, "not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (r *Registry) writeJSON(w http.ResponseWriter, doc any) {
+	b, err := apiMarshal(doc)
+	if err != nil {
+		logRuntimeError(r.logf, "encode registry response", err)
+		http.Error(w, "registry response unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := w.Write(append(b, '\n')); err != nil {
+		logRuntimeError(r.logf, "write registry response", err)
 	}
 }

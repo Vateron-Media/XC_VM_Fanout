@@ -2,6 +2,7 @@ package clusteragent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -40,8 +41,12 @@ func archiveMinuteName(sec int64) string {
 // and its .offset companion. .offset files are not counted toward the limit
 // (else retention keeps half the configured minutes). The caller passes
 // tv_archive_duration × 24 × 60 as the limit.
+var archiveReadDir = os.ReadDir
+var syncArchiveFile = (*os.File).Sync
+var closeArchiveFile = (*os.File).Close
+
 func pruneArchive(dir string, limit int) error {
-	ents, err := os.ReadDir(dir)
+	ents, err := archiveReadDir(dir)
 	if err != nil {
 		return err
 	}
@@ -56,7 +61,10 @@ func pruneArchive(dir string, limit int) error {
 		}
 		fi, err := e.Info()
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			return runtimeError("stat archive segment "+e.Name(), err)
 		}
 		segs = append(segs, seg{e.Name(), fi.ModTime()})
 	}
@@ -64,11 +72,15 @@ func pruneArchive(dir string, limit int) error {
 		return nil
 	}
 	sort.Slice(segs, func(i, j int) bool { return segs[i].mod.Before(segs[j].mod) })
+	var result error
 	for _, s := range segs[:len(segs)-limit] {
-		_ = os.Remove(filepath.Join(dir, s.name))
-		_ = os.Remove(filepath.Join(dir, s.name+".offset"))
+		if err := removeRuntimeFile(filepath.Join(dir, s.name)); err != nil {
+			result = joinIOErrors(result, err)
+			continue
+		}
+		result = joinIOErrors(result, removeRuntimeFile(filepath.Join(dir, s.name+".offset")))
 	}
-	return nil
+	return result
 }
 
 // minuteWriter appends bytes into the current UTC-minute file in dir, rotating
@@ -117,16 +129,12 @@ func (w *minuteWriter) closeCur() error {
 		return nil
 	}
 	path := filepath.Join(w.dir, w.curName)
-	_ = w.cur.Sync()
-	err := w.cur.Close()
+	err := errors.Join(runtimeError("sync archive minute "+path, syncArchiveFile(w.cur)), runtimeError("close archive minute "+path, closeArchiveFile(w.cur)))
 	w.cur = nil
 	if w.curBytes == 0 {
-		_ = os.Remove(path)
-		return err
+		return errors.Join(err, removeRuntimeFile(path))
 	}
-	if werr := os.WriteFile(path+".offset", []byte(strconv.FormatInt(findKeyframe(path), 10)), 0o644); werr != nil && err == nil {
-		err = werr
-	}
+	err = errors.Join(err, runtimeError("write archive offset "+path+".offset", os.WriteFile(path+".offset", []byte(strconv.FormatInt(findKeyframe(path), 10)), 0o644)))
 	return err
 }
 
@@ -153,27 +161,39 @@ var playlistSegRe = regexp.MustCompile(`_(\d+)\.ts`)
 
 // lastPlaylistSeg is PHP's `end(preg_match_all('/_(\d+)\.ts/'))`: the last
 // segment number listed in the playlist, or -1 when none/unreadable.
-func lastPlaylistSeg(playlist string) int {
+func lastPlaylistSeg(playlist string) (int, error) {
 	b, err := os.ReadFile(playlist)
 	if err != nil {
-		return -1
+		if os.IsNotExist(err) {
+			return -1, nil
+		}
+		return -1, runtimeError("read archive playlist "+playlist, err)
 	}
 	m := playlistSegRe.FindAllStringSubmatch(string(b), -1)
 	if len(m) == 0 {
-		return -1
+		return -1, nil
 	}
-	n, _ := strconv.Atoi(m[len(m)-1][1])
-	return n
+	n, err := strconv.Atoi(m[len(m)-1][1])
+	if err != nil {
+		return -1, runtimeError("parse archive playlist segment", err)
+	}
+	return n, nil
 }
 
-func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	if err != nil && !os.IsNotExist(err) {
+		logRuntimeError(nil, "stat "+p, err)
+	}
+	return err == nil
+}
 
 // run follows STREAMS_PATH/<id>_<N>.ts (complete once <id>_<N+1>.ts exists),
 // appending each through a minuteWriter, until the stream stops, the playlist
 // disappears, ctx ends, or no progress for `stall`. It starts one past the last
 // segment the playlist lists (avoiding a partial), and follows a forward gap
 // (purge/skip) or a backward reset (restart) by re-reading the playlist.
-func (j *archiveJob) run(ctx context.Context) error {
+func (j *archiveJob) run(ctx context.Context) (result error) {
 	if j.now == nil {
 		j.now = time.Now
 	}
@@ -195,10 +215,14 @@ func (j *archiveJob) run(ctx context.Context) error {
 		return err
 	}
 	playlist := filepath.Join(j.streamsDir, fmt.Sprintf("%d_.m3u8", j.streamID))
-	seg := lastPlaylistSeg(playlist) + 1 // -1+1=0 when none listed
+	last, err := lastPlaylistSeg(playlist)
+	if err != nil {
+		return err
+	}
+	seg := last + 1 // -1+1=0 when none listed
 	limit := j.durationDays * 24 * 60
 	w := newMinuteWriter(j.archiveDir, j.now)
-	defer w.close()
+	defer func() { result = joinIOErrors(result, w.close()) }()
 	lastPrune, lastProgress := j.now(), j.now()
 	for {
 		if ctx.Err() != nil {
@@ -208,13 +232,19 @@ func (j *archiveJob) run(ctx context.Context) error {
 			return nil
 		}
 		if j.now().Sub(lastPrune) >= time.Hour {
-			_ = pruneArchive(j.archiveDir, limit)
+			if err := pruneArchive(j.archiveDir, limit); err != nil {
+				return runtimeError("prune archive", err)
+			}
 			lastPrune = j.now()
 		}
 		segFile := filepath.Join(j.streamsDir, fmt.Sprintf("%d_%d.ts", j.streamID, seg))
 		nextFile := filepath.Join(j.streamsDir, fmt.Sprintf("%d_%d.ts", j.streamID, seg+1))
 		if !fileExists(segFile) || !fileExists(nextFile) {
-			if fresh := lastPlaylistSeg(playlist); fresh >= 0 && (fresh > seg+1 || fresh < seg-1) {
+			fresh, err := lastPlaylistSeg(playlist)
+			if err != nil {
+				return err
+			}
+			if fresh >= 0 && (fresh > seg+1 || fresh < seg-1) {
 				seg = fresh // forward gap or backward restart: follow the source counter
 				lastProgress = j.now()
 				continue
@@ -240,12 +270,15 @@ func (j *archiveJob) run(ctx context.Context) error {
 // appendSegment streams a completed source segment into the minute writer in
 // 64 KiB chunks (rotation is chunk-granular, as in PHP). A segment pruned
 // between the existence check and open is skipped (nil), and the caller advances.
-func (j *archiveJob) appendSegment(path string, w *minuteWriter) error {
+func (j *archiveJob) appendSegment(path string, w *minuteWriter) (result error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return runtimeError("open archive source "+path, err)
 	}
-	defer f.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(f, "close archive source "+path)) }()
 	buf := make([]byte, 65536)
 	for {
 		n, rerr := f.Read(buf)

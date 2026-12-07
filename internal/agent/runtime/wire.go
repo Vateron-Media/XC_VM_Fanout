@@ -36,9 +36,11 @@ type outRequest struct {
 
 // newRequest draws a nonce, stamps it on MAIN's clock (mainNowMs) and builds
 // the context of a POST of op.
+var randomBytes = rand.Read
+
 func newRequest(agent, node, op, contentType string, epoch uint64, mainNowMs func() int64) (*outRequest, error) {
 	nonce := make([]byte, 16)
-	if _, err := rand.Read(nonce); err != nil {
+	if _, err := randomBytes(nonce); err != nil {
 		return nil, err
 	}
 	r := &outRequest{agent: agent, node: node, contentType: contentType, epoch: epoch, ts: uint64(mainNowMs()), nonce: nonce}
@@ -76,7 +78,7 @@ func (r *outRequest) header(body, macKey []byte, signKey ed25519.PrivateKey) htt
 
 // postWith sends one POST over hc and reads at most MaxReply of the reply; a
 // longer or unreadable reply is ErrTransport.
-func postWith(ctx context.Context, hc *http.Client, url string, h http.Header, body []byte) (int, http.Header, []byte, error) {
+func postWith(ctx context.Context, hc *http.Client, url string, h http.Header, body []byte) (code int, header http.Header, data []byte, result error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, nil, err
@@ -86,7 +88,7 @@ func postWith(ctx context.Context, hc *http.Client, url string, h http.Header, b
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	defer res.Body.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(res.Body, "close HTTP response")) }()
 	rb, err := io.ReadAll(io.LimitReader(res.Body, MaxReply+1))
 	if err != nil || len(rb) > MaxReply {
 		return 0, nil, nil, ErrTransport
@@ -136,7 +138,7 @@ func verifyDenial(panelPub []byte, node string, status int, h http.Header, body,
 // getSigned fetches a panel-signed document (health, challenge) over hc: its
 // status, headers and at most maxSigned of its body. The caller checks the
 // signature, with the key it trusts.
-func getSigned(ctx context.Context, hc *http.Client, url string) (int, http.Header, []byte, error) {
+func getSigned(ctx context.Context, hc *http.Client, url string) (code int, header http.Header, data []byte, result error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, nil, nil, err
@@ -145,7 +147,7 @@ func getSigned(ctx context.Context, hc *http.Client, url string) (int, http.Head
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	defer res.Body.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(res.Body, "close HTTP response")) }()
 	body, err := io.ReadAll(io.LimitReader(res.Body, maxSigned))
 	if err != nil {
 		return 0, nil, nil, err

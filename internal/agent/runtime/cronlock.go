@@ -33,8 +33,10 @@ func cronLockPath(cronsDir, phpClass string) string {
 // procStat reads /proc/<pid>/stat and returns the process state byte and
 // starttime (field 22, ticks since boot). ok=false when stat can't be read
 // (a non-Linux host or a vanished pid).
+var procStatRead = os.ReadFile
+
 func procStat(pid int) (state byte, startTicks int64, ok bool) {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	b, err := procStatRead(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		return 0, 0, false
 	}
@@ -100,6 +102,7 @@ func acquireCronLock(path string) (release func(), ok bool) {
 		return nil, false
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o775); err != nil {
+		logRuntimeError(nil, "create cron lock directory", err)
 		return nil, false
 	}
 	pid := os.Getpid()
@@ -108,7 +111,8 @@ func acquireCronLock(path string) (release func(), ok bool) {
 		content += " " + strconv.FormatInt(start, 10)
 	}
 	if err := os.WriteFile(path, []byte(content), 0o640); err != nil {
+		logRuntimeError(nil, "write cron lock "+path, err)
 		return nil, false
 	}
-	return func() { _ = os.Remove(path) }, true
+	return func() { logRuntimeError(nil, "release cron lock", removeRuntimeFile(path)) }, true
 }

@@ -2,7 +2,6 @@ package clusteragent
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 )
@@ -33,9 +32,11 @@ func (a *Agent) SendSnapshot(ctx context.Context) error {
 	defer a.snapshotting.Store(false)
 	records := a.Registry.Records()
 	id := make([]byte, 8)
-	rand.Read(id)
+	if _, err := randomBytes(id); err != nil {
+		return runtimeError("generate connection snapshot id", err)
+	}
 	snap := hex.EncodeToString(id)
-	for seq := 0; seq == 0 || seq*SnapshotChunk < len(records); seq++ {
+	for seq := 0; ; seq++ {
 		end := min((seq+1)*SnapshotChunk, len(records))
 		chunk := records[seq*SnapshotChunk : end]
 		var out struct {
@@ -72,5 +73,4 @@ func (a *Agent) SendSnapshot(ctx context.Context) error {
 			return nil
 		}
 	}
-	return nil
 }

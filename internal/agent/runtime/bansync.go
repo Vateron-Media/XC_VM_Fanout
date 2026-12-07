@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -71,24 +72,29 @@ func (a *Agent) syncBans(ctx context.Context) {
 		a.logf("cluster: ban sync: %v", err)
 		return
 	}
-	_ = os.WriteFile(marker, []byte(hash+"\n"+strconv.FormatInt(time.Now().Unix(), 10)), 0o640)
+	logRuntimeError(a.Logf, "write ban sync marker", os.WriteFile(marker, []byte(hash+"\n"+strconv.FormatInt(time.Now().Unix(), 10)), 0o640))
 }
 
 // flushBans empties both ipsets (the node.root `flush` action) and drops the
 // marker so the next syncBans tick re-fills from the replica.
-func (a *Agent) flushBans(ctx context.Context) {
+func (a *Agent) flushBans(ctx context.Context) error {
 	if !banHaveIpset() {
-		return
+		return nil
 	}
+	var result error
 	if privEscalate {
-		_ = helperVerb(ctx, "ban-flush")
+		result = runtimeError("flush ban sets", helperVerb(ctx, "ban-flush"))
 	} else {
-		_, _ = banExec(ctx, "", "ipset", "flush", banSet4)
-		_, _ = banExec(ctx, "", "ipset", "flush", banSet6)
+		_, err := banExec(ctx, "", "ipset", "flush", banSet4)
+		result = runtimeError("flush ban set "+banSet4, err)
+		_, err = banExec(ctx, "", "ipset", "flush", banSet6)
+		result = joinIOErrors(result, runtimeError("flush ban set "+banSet6, err))
 	}
 	if a.ReplicaDir != "" {
-		_ = os.Remove(filepath.Join(a.ReplicaDir, banMarkerName))
+		result = joinIOErrors(result, removeRuntimeFile(filepath.Join(a.ReplicaDir, banMarkerName)))
 	}
+	logRuntimeError(a.Logf, "flush viewer bans", result)
+	return result
 }
 
 // banBlocklist is the replica's blocked IPs, sorted and de-duped — the same source
@@ -139,14 +145,14 @@ func (a *Agent) applyBanSets(ctx context.Context, ips []string) error {
 func applyBanFamily(ctx context.Context, set, family, tool string, want []string) error {
 	create := " hash:ip family " + family + " maxelem " + strconv.Itoa(banSetMax) + " -exist\n"
 	var b strings.Builder
-	b.WriteString("create " + set + create)
-	b.WriteString("create " + set + "_new" + create)
-	b.WriteString("flush " + set + "_new\n")
+	fmt.Fprintf(&b, "create %s%s", set, create)
+	fmt.Fprintf(&b, "create %s_new%s", set, create)
+	fmt.Fprintf(&b, "flush %s_new\n", set)
 	for _, ip := range want {
-		b.WriteString("add " + set + "_new " + ip + "\n")
+		fmt.Fprintf(&b, "add %s_new %s\n", set, ip)
 	}
-	b.WriteString("swap " + set + "_new " + set + "\n")
-	b.WriteString("destroy " + set + "_new\n")
+	fmt.Fprintf(&b, "swap %s_new %s\n", set, set)
+	fmt.Fprintf(&b, "destroy %s_new\n", set)
 	if _, err := banExec(ctx, b.String(), "ipset", "restore"); err != nil {
 		return err
 	}

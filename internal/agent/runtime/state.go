@@ -143,11 +143,13 @@ func (s *State) Save() error {
 	return s.saveLocked()
 }
 
+var marshalState = json.MarshalIndent
+
 func (s *State) saveLocked() error {
 	sort.Slice(s.Epochs, func(i, j int) bool { return s.Epochs[i].Epoch > s.Epochs[j].Epoch }) // newest first
-	b, err := json.MarshalIndent(s, "", "  ")
+	b, err := marshalState(s, "", "  ")
 	if err != nil {
-		return err
+		return runtimeError("encode agent state", err)
 	}
 	return writeFile(s.path, b, fileWrite{perm: 0o600, exact: true})
 }

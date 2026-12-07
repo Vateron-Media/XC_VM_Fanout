@@ -1,6 +1,7 @@
 package clusteragent
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,6 +16,9 @@ import (
 // does not affect correctness). PHP uses the read_buffer_size setting.
 const timeshiftBuf = 256 * 1024
 
+var timeshiftStat = os.Stat
+var timeshiftOpen = os.Open
+
 // timeshiftStartTimestamp ports StreamUtils::timeshiftStartTimestamp: a numeric
 // unix ts, or "YYYYMMDD-H", or "Y-m-d:H-i" interpreted as wall-clock in the panel
 // timezone (loc). Returns 0 when it does not parse.
@@ -23,7 +27,13 @@ func timeshiftStartTimestamp(s string, loc *time.Location) int64 {
 	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return n
 	}
-	atoi := func(x string) int { n, _ := strconv.Atoi(strings.TrimSpace(x)); return n }
+	atoi := func(x string) int {
+		n, err := strconv.Atoi(strings.TrimSpace(x))
+		if err != nil {
+			return 0
+		}
+		return n
+	}
 	if strings.Count(s, "-") == 1 {
 		p := strings.SplitN(s, "-", 2) // YYYYMMDD-H
 		if len(p[0]) < 8 {
@@ -112,12 +122,12 @@ func (a *Agent) serveAdminTimeshift(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// nosemgrep: go.net.path-traversal.net-http-path-traversal-taint.net-http-path-traversal-taint -- segment is sanitized (sanitizeSegmentName strips / and \) and the path is confined by withinDir to archiveDir (archivePath/<int64 id>); no traversal input reaches os.Open.
-		f, err := os.Open(path)
+		f, err := timeshiftOpen(path)
 		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
-		defer f.Close()
+		defer a.closeResource(f, "close archive segment "+path)
 		fi, err := f.Stat()
 		if err != nil || fi.IsDir() {
 			http.NotFound(w, r)
@@ -142,14 +152,14 @@ func (a *Agent) serveAdminTimeshift(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	archiveName := func(sec int64) string { return time.Unix(sec, 0).UTC().Format("2006-01-02:15-04") + ".ts" }
-	if st, err := os.Stat(filepath.Join(archiveDir, archiveName(ts))); err != nil || st.IsDir() {
+	if st, err := timeshiftStat(filepath.Join(archiveDir, archiveName(ts))); err != nil || st.IsDir() {
 		http.NotFound(w, r) // the first minute must exist (and be readable)
 		return
 	}
 	var queue []tsSeg
 	for i := 0; i < dur; i++ {
 		p := filepath.Join(archiveDir, archiveName(ts+int64(i)*60))
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		if st, err := timeshiftStat(p); err == nil && !st.IsDir() {
 			queue = append(queue, tsSeg{p, st.Size()})
 		}
 	}
@@ -165,17 +175,18 @@ func (a *Agent) serveAdminTimeshift(w http.ResponseWriter, r *http.Request) {
 			b.WriteString("#EXTINF:60.0,\n")
 			base := filepath.Base(s.path)
 			if ui := q.Get("uitoken"); ui != "" {
-				b.WriteString("/admin/timeshift?extension=m3u8&segment=" + base + "&uitoken=" + ui + "\n")
+				fmt.Fprintf(&b, "/admin/timeshift?extension=m3u8&segment=%s&uitoken=%s\n", base, ui)
 			} else {
-				b.WriteString("/admin/timeshift?extension=m3u8&stream=" + strconv.FormatInt(adm.streamID, 10) +
-					"&segment=" + base + "&password=" + a.secret("live_streaming_pass") + "\n")
+				fmt.Fprintf(&b, "/admin/timeshift?extension=m3u8&stream=%d&segment=%s&password=%s\n", adm.streamID, base, a.secret("live_streaming_pass"))
 			}
 		}
 		b.WriteString("#EXT-X-ENDLIST")
 		out := b.String()
 		w.Header().Set("Content-Type", "application/x-mpegurl")
 		w.Header().Set("Content-Length", strconv.Itoa(len(out)))
-		_, _ = io.WriteString(w, out)
+		if _, err := io.WriteString(w, out); err != nil {
+			a.logFailure("write timeshift playlist for "+strconv.FormatInt(adm.streamID, 10), err)
+		}
 		return
 	}
 
@@ -251,8 +262,11 @@ func (a *Agent) serveTimeshiftConcat(w http.ResponseWriter, r *http.Request, que
 		if fileEnd <= start {
 			continue // entirely before the requested range
 		}
-		f, err := os.Open(s.path)
+		f, err := timeshiftOpen(s.path)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				a.logFailure("open timeshift segment "+s.path, err)
+			}
 			break // removed by the retention pass mid-stream
 		}
 		var off int64
@@ -260,15 +274,24 @@ func (a *Agent) serveTimeshiftConcat(w http.ResponseWriter, r *http.Request, que
 			off = start - fileStart
 		}
 		if _, err := f.Seek(off, io.SeekStart); err != nil {
-			_ = f.Close()
+			a.logFailure("seek timeshift segment "+s.path, err)
+			a.closeResource(f, "close unseekable timeshift segment")
 			break
 		}
 		toCopy := s.size - off
 		if toCopy > remaining {
 			toCopy = remaining
 		}
-		n, _ := io.CopyBuffer(w, io.LimitReader(f, toCopy), buf)
-		_ = f.Close()
+		n, err := io.CopyBuffer(w, io.LimitReader(f, toCopy), buf)
+		err = joinIOErrors(err, closeRuntimeResource(f, "close timeshift segment"))
+		if err != nil {
+			a.logFailure("copy timeshift segment "+s.path, err)
+			return
+		}
+		if n != toCopy {
+			a.logFailure("copy timeshift segment "+s.path, io.ErrUnexpectedEOF)
+			return
+		}
 		remaining -= n
 	}
 }

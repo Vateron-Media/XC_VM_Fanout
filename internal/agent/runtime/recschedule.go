@@ -9,6 +9,7 @@ package clusteragent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -114,10 +115,15 @@ func (a *Agent) streamRecordings(id string) []recording {
 			} `json:"recordings"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(b, &w) != nil {
+	if err := json.Unmarshal(b, &w); err != nil {
+		logRuntimeError(a.Logf, "decode scheduled recordings for stream "+id, err)
 		return nil
 	}
-	sid, _ := strconv.ParseInt(id, 10, 64)
+	sid, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		logRuntimeError(a.Logf, "parse recording stream id", err)
+		return nil
+	}
 	var out []recording
 	for _, r := range w.Data.Recordings {
 		out = append(out, recording{
@@ -167,9 +173,10 @@ func (a *Agent) markRecordingStatus(id int64, status int) {
 		return
 	}
 	if err := os.MkdirAll(a.recStatusDir(), 0o750); err != nil {
+		logRuntimeError(a.Logf, "create recording status directory", err)
 		return
 	}
-	_ = os.WriteFile(filepath.Join(a.recStatusDir(), strconv.FormatInt(id, 10)), []byte(strconv.Itoa(status)), 0o640)
+	logRuntimeError(a.Logf, fmt.Sprintf("write recording %d status", id), os.WriteFile(filepath.Join(a.recStatusDir(), strconv.FormatInt(id, 10)), []byte(strconv.Itoa(status)), 0o640))
 }
 
 // localRecordingStatus is StreamRuntime::recordingStatus: the node's own last
@@ -181,6 +188,7 @@ func (a *Agent) localRecordingStatus(id int64) (int, bool) {
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil {
+		logRuntimeError(a.Logf, "decode local recording status", err)
 		return 0, false
 	}
 	return n, true
@@ -247,7 +255,9 @@ func (a *Agent) reconcileArchiveWorkers(ctx context.Context) error {
 				logf:         a.logf,
 				running:      func() bool { r, _, ok := a.fanoutStreamStatus(c, strconv.FormatInt(sid, 10)); return ok && r },
 			}
-			j.run(c)
+			if err := j.run(c); err != nil && err != context.Canceled {
+				logRuntimeError(a.Logf, fmt.Sprintf("archive stream %d", sid), err)
+			}
 		})
 	}
 	archivers.stopAllExcept(wanted)
@@ -262,10 +272,6 @@ func (a *Agent) runRecordingSchedulers(ctx context.Context) {
 	if a.flows.Load()&FlowStreams == 0 {
 		return
 	}
-	if err := a.scheduleRecordings(ctx); err != nil && a.Logf != nil {
-		a.Logf("cluster: recordings: %v", err)
-	}
-	if err := a.reconcileArchiveWorkers(ctx); err != nil && a.Logf != nil {
-		a.Logf("cluster: archive reconcile: %v", err)
-	}
+	logRuntimeError(a.Logf, "schedule recordings", a.scheduleRecordings(ctx))
+	logRuntimeError(a.Logf, "reconcile archive workers", a.reconcileArchiveWorkers(ctx))
 }

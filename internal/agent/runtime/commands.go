@@ -72,18 +72,23 @@ var CommandsIdle = 2 * time.Second
 const FlowCommands = 2
 
 // ExecViaPHP runs commands through the node's `console.php cluster:exec`.
+var marshalCommandInput = json.Marshal
+
 func ExecViaPHP(php, console string, timeout time.Duration) Executor {
 	return func(ctx context.Context, cmd *Command, wire WireCommand) (bool, []byte) {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		in, _ := json.Marshal(map[string]string{"doc": wire.Doc, "sig": wire.Sig})
+		in, err := marshalCommandInput(map[string]string{"doc": wire.Doc, "sig": wire.Sig})
+		if err != nil {
+			return false, []byte(runtimeError("encode cluster command", err).Error())
+		}
 		c := exec.CommandContext(ctx, php, console, "cluster:exec")
 		c.Stdin = bytes.NewReader(in)
 		var out, errOut limitedBuffer
 		out.max, errOut.max = MaxResult, 4096
 		c.Stdout, c.Stderr = &out, &errOut
 		if err := c.Run(); err != nil {
-			return false, []byte(fmt.Sprintf("cluster:exec: %v: %s", err, bytes.TrimSpace(errOut.Bytes())))
+			return false, fmt.Appendf(nil, "cluster:exec: %v: %s", err, bytes.TrimSpace(errOut.Bytes()))
 		}
 		return true, out.Bytes()
 	}
@@ -180,7 +185,10 @@ func (a *Agent) handleCommand(ctx context.Context, w WireCommand, run Executor) 
 			CmdID string `json:"cmd_id"`
 			Seq   uint64 `json:"seq"`
 		}
-		json.Unmarshal([]byte(w.Doc), &probe)
+		if decodeErr := json.Unmarshal([]byte(w.Doc), &probe); decodeErr != nil {
+			logRuntimeError(a.Logf, "decode refused command identity", decodeErr)
+			return cmdStuck
+		}
 		id, result = probe.CmdID, []byte("refused: "+err.Error())
 		a.logf("cluster: command %s refused: %v", probe.CmdID, err)
 		c.State.mu.Lock()
@@ -264,7 +272,7 @@ func ackRefused(err error) bool {
 // error.
 func (a *Agent) ack(ctx context.Context, id string, ok bool, result []byte) error {
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; ; attempt++ {
 		var r struct {
 			OK bool `json:"ok"`
 		}
@@ -276,7 +284,6 @@ func (a *Agent) ack(ctx context.Context, id string, ok bool, result []byte) erro
 			return err
 		}
 	}
-	return err
 }
 
 // RunCommands keeps a commands long-poll open until ctx ends.
@@ -291,6 +298,10 @@ func (a *Agent) ack(ctx context.Context, id string, ok bool, result []byte) erro
 // spin against it, one PHP worker a request, for as long as the row's own
 // exp says.
 func (a *Agent) RunCommands(ctx context.Context, run Executor) {
+	a.runCommands(ctx, run, sleep)
+}
+
+func (a *Agent) runCommands(ctx context.Context, run Executor, wait func(context.Context, time.Duration) bool) {
 	jobs := make(chan asideJob, AsideQueue)
 	if a.goBg(func() { a.runAside(ctx, run, jobs) }) {
 		a.aside = jobs
@@ -306,7 +317,7 @@ func (a *Agent) RunCommands(ctx context.Context, run Executor) {
 		// Only a node whose COMMANDS flow is on holds a poll open on MAIN
 		// (each one holds a PHP worker there).
 		if a.flows.Load()&FlowCommands == 0 {
-			if !sleep(ctx, CommandsIdle) {
+			if !wait(ctx, CommandsIdle) {
 				return
 			}
 			continue
@@ -321,12 +332,12 @@ func (a *Agent) RunCommands(ctx context.Context, run Executor) {
 			}
 			if w, ok := busyWait(err); ok {
 				// MAIN is starting: poll again when it says.
-				if !sleep(ctx, w) {
+				if !wait(ctx, w) {
 					return
 				}
 				continue
 			}
-			if !sleep(ctx, backoff) {
+			if !wait(ctx, backoff) {
 				return
 			}
 			backoff = min(backoff*2, 30*time.Second)
@@ -361,7 +372,7 @@ func (a *Agent) RunCommands(ctx context.Context, run Executor) {
 			continue
 		}
 		stuck = min(max(2*stuck, 250*time.Millisecond), CommandsStuck)
-		if !sleep(ctx, stuck) {
+		if !wait(ctx, stuck) {
 			return
 		}
 	}

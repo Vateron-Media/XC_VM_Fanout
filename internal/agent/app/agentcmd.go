@@ -151,6 +151,14 @@ func nodeRootGoFor(serveOnly bool, console string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
+var (
+	runAgent        = (*clusteragent.Agent).Run
+	enrolByCode     = clusteragent.EnrolByCode
+	agentExecutable = os.Executable
+	agentRemove     = os.Remove
+	marshalHealth   = json.Marshal
+)
+
 func Main(version string) {
 	args := os.Args[1:]
 	cmd := "run"
@@ -198,15 +206,17 @@ func Main(version string) {
 	case "version":
 		// The first line is the version (what an install checks); the
 		// second names what run.sh may ask of this agent.
-		fmt.Println(version)
-		fmt.Println("features: " + clusteragent.FeatureReached)
+		printCLI("%s\n", version)
+		printCLI("features: %s\n", clusteragent.FeatureReached)
 		return
 	case "keygen":
 		res, err := clusteragent.Keygen(*statePath, *uuid)
 		if err != nil {
 			log.Fatalf("xc_agent keygen: %v", err)
 		}
-		json.NewEncoder(os.Stdout).Encode(res)
+		if err := json.NewEncoder(os.Stdout).Encode(res); err != nil {
+			log.Fatalf("xc_agent keygen: write result: %v", err)
+		}
 		return
 	case "probe":
 		pub, err := hex.DecodeString(*panelPub)
@@ -219,7 +229,7 @@ func Main(version string) {
 		if err != nil {
 			log.Fatalf("xc_agent probe: %v", err)
 		}
-		fmt.Println("OK " + u)
+		printCLI("OK %s\n", u)
 		return
 	case "install":
 		var d clusteragent.InstallData
@@ -229,7 +239,7 @@ func Main(version string) {
 		if err := clusteragent.Install(*statePath, d); err != nil {
 			log.Fatalf("xc_agent install: %v", err)
 		}
-		fmt.Println("OK")
+		printCLI("OK\n")
 		return
 	case "enrol":
 		// Break-glass enrolment with a code from `console.php cluster:enrol-code`.
@@ -238,17 +248,17 @@ func Main(version string) {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		err := clusteragent.EnrolByCode(ctx, *statePath, fs.Arg(0), "xc_agent/"+version, *force, func(sas string) {
-			fmt.Printf("Request sent. On MAIN, approve it with this SAS:\n\n  %s\n\n(console.php cluster:enrol-approve <serverID> %s). Waiting for the decision...\n", sas, sas)
+		err := enrolByCode(ctx, *statePath, fs.Arg(0), "xc_agent/"+version, *force, func(sas string) {
+			printCLI("Request sent. On MAIN, approve it with this SAS:\n\n  %s\n\n(console.php cluster:enrol-approve <serverID> %s). Waiting for the decision...\n", sas, sas)
 		})
 		if err != nil {
 			log.Fatalf("xc_agent enrol: %v", err)
 		}
 		// A node MAIN had stopped may run again: the supervisor starts it.
-		if exe, err := os.Executable(); err == nil {
-			os.Remove(filepath.Join(filepath.Dir(exe), "stopped"))
+		if err := clearStoppedMarker(); err != nil {
+			log.Fatalf("xc_agent enrol: %v", err)
 		}
-		fmt.Println("OK")
+		printCLI("OK\n")
 		return
 	case "lease":
 		// Its own case, above the group that loads a complete state: an operator
@@ -257,7 +267,7 @@ func Main(version string) {
 		if err != nil {
 			log.Fatalf("xc_agent lease: %v", err)
 		}
-		fmt.Print(out)
+		printCLI("%s", out)
 		return
 	case "run", "health":
 		if cmd == "run" && *role == "main" {
@@ -279,6 +289,8 @@ func Main(version string) {
 					log.Fatalf("xc_agent: role main: %v", err)
 				}
 				return
+			} else if !errors.Is(err, os.ErrNotExist) {
+				log.Fatalf("xc_agent: role main: stat state %s: %v", *statePath, err)
 			}
 			log.Printf("xc_agent %s: role main, relay proxy on %s (no MAIN identity: it answers 503)", version, *relayAddr)
 			if err := (&clusteragent.Agent{}).ServeRelayProxy(ctx, *relayAddr, filepath.Dir(*statePath)); err != nil {
@@ -290,7 +302,7 @@ func Main(version string) {
 			log.Fatalf("xc_agent: unknown role %q (lb, main)", *role)
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (run, health, keygen, probe, install, enrol, lease, version)\n", cmd)
+		log.Printf("unknown command %q (run, health, keygen, probe, install, enrol, lease, version)", cmd)
 		os.Exit(2)
 	}
 
@@ -308,11 +320,14 @@ func Main(version string) {
 			doc, err := client.Health(ctx, u)
 			if err != nil {
 				lastErr = err
-				fmt.Printf("%s: %v\n", u, err)
+				printCLI("%s: %v\n", u, err)
 				continue
 			}
-			b, _ := json.Marshal(doc)
-			fmt.Printf("%s: OK %s\n", u, b)
+			b, err := marshalHealth(doc)
+			if err != nil {
+				log.Fatalf("xc_agent health: encode response: %v", err)
+			}
+			printCLI("%s: OK %s\n", u, b)
 			return
 		}
 		log.Fatalf("xc_agent: no MAIN URL answered with a valid health document: %v", lastErr)
@@ -354,7 +369,7 @@ func Main(version string) {
 	}
 	a.SetNodePaths(*nodeStreams, *nodeLogs, *nodeServerID, *ffmpegGpu, *ffprobeBin, *fanoutBinary)
 	log.Printf("xc_agent %s: node %s, %d MAIN URL(s)", version, st.NodeUUID, len(st.MainURLs))
-	err = a.Run(ctx)
+	err = runAgent(a, ctx)
 	switch {
 	case err == nil, errors.Is(err, context.Canceled):
 		log.Printf("xc_agent: stopped")
@@ -367,6 +382,24 @@ func Main(version string) {
 	default:
 		log.Fatalf("xc_agent: %v", err)
 	}
+}
+
+func printCLI(format string, args ...any) {
+	if _, err := fmt.Fprintf(os.Stdout, format, args...); err != nil {
+		log.Fatalf("xc_agent: write output: %v", err)
+	}
+}
+
+func clearStoppedMarker() error {
+	exe, err := agentExecutable()
+	if err != nil {
+		return fmt.Errorf("locate executable to clear stopped marker: %w", err)
+	}
+	path := filepath.Join(filepath.Dir(exe), "stopped")
+	if err := agentRemove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stopped marker %s: %w", path, err)
+	}
+	return nil
 }
 
 type multiFlag []string

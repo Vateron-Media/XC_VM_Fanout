@@ -74,6 +74,9 @@ type inflight struct {
 	Files []string `json:"files"`
 }
 
+var readLaneSpool = readSpoolFile
+var writeLaneInflight = writeFile
+
 type laneSpool struct {
 	lane  Lane
 	dir   string // spool/<lane>
@@ -168,8 +171,7 @@ func (a *Agent) shipOnce(ctx context.Context, ls *laneSpool, next int64) (int64,
 		}
 	case fl.First+int64(fl.Count)-1 < next:
 		// Resumed after a restart and MAIN's cursor already covers it: applied.
-		ls.finish(fl)
-		return next, false, nil
+		return next, false, ls.finish(fl)
 	case fl.First != next:
 		// Not applied, and MAIN expects another number (its cursor moved back).
 		fl.First = next
@@ -185,8 +187,7 @@ func (a *Agent) shipOnce(ctx context.Context, ls *laneSpool, next int64) (int64,
 		// Only this loop deletes spool files; a count that changed means the
 		// spool was tampered with. Drop the batch rather than guess.
 		a.logf("cluster: events %s: in-flight batch changed on disk; dropping it", ls.lane.Name)
-		ls.finish(fl)
-		return next, false, nil
+		return next, false, ls.finish(fl)
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		var out EventsResult
@@ -203,8 +204,7 @@ func (a *Agent) shipOnce(ctx context.Context, ls *laneSpool, next int64) (int64,
 				return next, false, err
 			}
 			if expected > fl.First+int64(fl.Count)-1 {
-				ls.finish(fl) // already applied
-				return expected, false, nil
+				return expected, false, ls.finish(fl) // already applied
 			}
 			fl.First = expected
 			if err := ls.saveInflight(fl); err != nil {
@@ -219,8 +219,7 @@ func (a *Agent) shipOnce(ctx context.Context, ls *laneSpool, next int64) (int64,
 		if out.Dropped > 0 {
 			a.logf("cluster: events %s: MAIN refused %d of %d (flow off?)", ls.lane.Name, out.Dropped, fl.Count)
 		}
-		ls.finish(fl)
-		return max(fl.First+int64(fl.Count), out.Useq+1), true, nil
+		return max(fl.First+int64(fl.Count), out.Useq+1), true, ls.finish(fl)
 	}
 	return next, false, errors.New("clusteragent: events kept hitting a gap")
 }
@@ -236,8 +235,10 @@ func expectedUseq(d *Denial) int64 {
 }
 
 // spooled lists the lane's complete files, oldest first.
+var readSpoolDirectory = os.ReadDir
+
 func (ls *laneSpool) spooled() ([]os.DirEntry, error) {
-	entries, err := os.ReadDir(ls.dir)
+	entries, err := readSpoolDirectory(ls.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -264,12 +265,17 @@ func (ls *laneSpool) collect() ([]string, []json.RawMessage, error) {
 	var events []json.RawMessage
 	size := 0
 	for _, e := range entries {
-		evs, n, err := readSpoolFile(filepath.Join(ls.dir, e.Name()))
+		evs, n, err := readLaneSpool(filepath.Join(ls.dir, e.Name()))
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, nil, runtimeError("read event spool "+e.Name(), err)
 		}
 		if len(evs) == 0 {
-			os.Remove(filepath.Join(ls.dir, e.Name())) // nothing usable in it
+			if err := removeRuntimeFile(filepath.Join(ls.dir, e.Name())); err != nil {
+				return nil, nil, err
+			}
 			continue
 		}
 		if len(files) > 0 && (len(events)+len(evs) > MaxBatchEvents || size+n > MaxBatchBytes) {
@@ -285,7 +291,7 @@ func (ls *laneSpool) collect() ([]string, []json.RawMessage, error) {
 func (ls *laneSpool) read(files []string) ([]json.RawMessage, error) {
 	var events []json.RawMessage
 	for _, f := range files {
-		evs, _, err := readSpoolFile(filepath.Join(ls.dir, f))
+		evs, _, err := readLaneSpool(filepath.Join(ls.dir, f))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -365,6 +371,7 @@ func (ls *laneSpool) housekeep(fl *inflight, logf func(string, ...any)) bool {
 func (ls *laneSpool) enforceCap(exclude map[string]bool) {
 	entries, err := ls.spooled()
 	if err != nil {
+		logRuntimeError(nil, "list capped event spool", err)
 		return
 	}
 	var total int64
@@ -373,10 +380,15 @@ func (ls *laneSpool) enforceCap(exclude map[string]bool) {
 		if exclude[e.Name()] {
 			continue
 		}
-		if info, err := e.Info(); err == nil {
-			sizes[i] = info.Size()
-			total += sizes[i]
+		info, err := e.Info()
+		if err != nil {
+			if !os.IsNotExist(err) {
+				logRuntimeError(nil, "stat capped event spool "+e.Name(), err)
+			}
+			continue
 		}
+		sizes[i] = info.Size()
+		total += sizes[i]
 	}
 	dropped := 0
 	for i := 0; total > ls.lane.Cap && i < len(entries); i++ {
@@ -384,16 +396,22 @@ func (ls *laneSpool) enforceCap(exclude map[string]bool) {
 			continue
 		}
 		path := filepath.Join(ls.dir, entries[i].Name())
-		evs, _, _ := readSpoolFile(path)
-		if os.Remove(path) == nil {
+		evs, _, err := readSpoolFile(path)
+		if err != nil {
+			logRuntimeError(nil, "read capped event spool "+path, err)
+			continue
+		}
+		if err := removeRuntimeFile(path); err == nil {
 			dropped += len(evs)
 			total -= sizes[i]
+		} else {
+			logRuntimeError(nil, "remove capped event spool "+path, err)
 		}
 	}
 	if dropped > 0 {
 		// Reported to MAIN as a `skip`, from a file that sorts before any PHP
 		// spool file, so it goes in the next batch and survives a restart.
-		writeSkip(ls.dir, dropped, fmt.Sprint(time.Now().UnixNano()))
+		logRuntimeError(nil, "write event spool skip", writeSkip(ls.dir, dropped, fmt.Sprint(time.Now().UnixNano())))
 	}
 }
 
@@ -407,22 +425,30 @@ func (ls *laneSpool) loadInflight() (*inflight, error) {
 	}
 	var fl inflight
 	if json.Unmarshal(b, &fl) != nil || fl.First < 1 || len(fl.Files) == 0 {
-		os.Remove(ls.state) // unreadable: its files go again as a new batch
-		return nil, nil
+		return nil, removeRuntimeFile(ls.state) // its files go again as a new batch
 	}
 	return &fl, nil
 }
 
 // saveInflight persists the batch before it is sent (written aside, synced, renamed in).
+var marshalInflight = json.Marshal
+
 func (ls *laneSpool) saveInflight(fl *inflight) error {
-	b, _ := json.Marshal(fl)
-	return writeFile(ls.state, b, fileWrite{perm: 0o640})
+	b, err := marshalInflight(fl)
+	if err != nil {
+		return runtimeError("encode inflight event batch", err)
+	}
+	return writeLaneInflight(ls.state, b, fileWrite{perm: 0o640})
 }
 
 // finish deletes an applied batch's files, then its in-flight record.
-func (ls *laneSpool) finish(fl *inflight) {
+func (ls *laneSpool) finish(fl *inflight) error {
+	var result error
 	for _, f := range fl.Files {
-		os.Remove(filepath.Join(ls.dir, filepath.Base(f)))
+		result = errors.Join(result, removeRuntimeFile(filepath.Join(ls.dir, filepath.Base(f))))
 	}
-	os.Remove(ls.state)
+	if result != nil {
+		return result
+	}
+	return removeRuntimeFile(ls.state)
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -211,10 +212,14 @@ func (a *Agent) adminPolicy() (*adminPolicy, bool) {
 	}
 	b, err := os.ReadFile(a.GatewayPolicyFile)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			a.logFailure("read admin policy "+a.GatewayPolicyFile, err)
+		}
 		return nil, false
 	}
 	keys, acceptLegacy, subnet, ok := parseViewerKeys(b)
 	if !ok {
+		a.logFailure("decode admin token policy", errors.New("invalid token policy document"))
 		return nil, false
 	}
 	var p struct {
@@ -228,7 +233,10 @@ func (a *Agent) adminPolicy() (*adminPolicy, bool) {
 		VodBitratePlus  int                 `json:"vod_bitrate_plus"`
 		DefaultTimezone string              `json:"default_timezone"`
 	}
-	_ = json.Unmarshal(b, &p) // keys already parsed; paths/redirect are best-effort
+	if err := json.Unmarshal(b, &p); err != nil {
+		a.logFailure("decode admin policy "+a.GatewayPolicyFile, err)
+		return nil, false
+	}
 	return &adminPolicy{
 		keys: keys, acceptLegacy: acceptLegacy, subnetMatch: subnet,
 		streamsPath: p.Paths.Streams, vodPath: p.Paths.Vod, archivePath: p.Paths.Archive,
@@ -296,7 +304,9 @@ func (a *Agent) serveAdminThumb(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff") // never let a browser sniff the thumbnail as HTML
 		w.Header().Set("Age", strconv.Itoa(int(time.Since(fi.ModTime()).Seconds())))
 		// nosemgrep: go.net.xss.no-direct-write-to-responsewriter-taint.no-direct-write-to-responsewriter-taint -- b is the node's own <id>_.jpg (id is an int64), served as image/jpg with nosniff; it is not attacker-controlled content.
-		_, _ = w.Write(b)
+		if _, err := w.Write(b); err != nil {
+			a.logFailure("write admin thumbnail "+path, err)
+		}
 		return
 	}
 	bases := pol.redirect[strconv.FormatInt(m.VframesServerID, 10)]
@@ -390,7 +400,7 @@ func (a *Agent) serveAdminVOD(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	defer f.Close()
+	defer a.closeResource(f, "close admin VOD "+path)
 	fi, err := f.Stat()
 	if err != nil || fi.IsDir() {
 		http.NotFound(w, r)

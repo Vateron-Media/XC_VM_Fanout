@@ -254,7 +254,7 @@ func TestDrainErrorsPanelKeepsOnFailure(t *testing.T) {
 	orig := errPanelSpool
 	errPanelSpool = func(a *Agent, rows []map[string]any) error { return errors.New("refused") }
 	defer func() { errPanelSpool = orig }()
-	if err := a.drainErrors(); err != nil {
+	if err := a.drainErrors(); err == nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(logFile); err != nil {

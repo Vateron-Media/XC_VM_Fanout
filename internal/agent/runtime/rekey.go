@@ -148,7 +148,7 @@ func (c *Client) Rekey(ctx context.Context, identity map[string]any) (*cc.Token,
 // rekeyOnce sends one token_rekey with the challenge: a fresh per-epoch key,
 // nonce and stamp each time.
 func (c *Client) rekeyOnce(ctx context.Context, boxPub []byte, ch *Challenge, identity map[string]any) (*cc.Token, error) {
-	ephSk, ephPub, err := cc.NewX25519()
+	ephSk, ephPub, err := newEphemeralKey()
 	if err != nil {
 		return nil, err
 	}

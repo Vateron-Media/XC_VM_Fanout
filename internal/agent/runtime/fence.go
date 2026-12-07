@@ -2,9 +2,7 @@ package clusteragent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -146,7 +144,11 @@ func (a *Agent) takeFence(cmd *Command) (bool, []byte) {
 	}
 	a.logf("cluster: fenced by MAIN (%s), drain %d min", reason, drain)
 	state := a.fenceTick(time.Now())
-	out, _ := json.Marshal(map[string]any{"result": true, "state": state})
+	out, err := apiMarshal(map[string]any{"result": true, "state": state})
+	if err != nil {
+		a.logFailure("encode fence result", err)
+		return false, []byte("refused: encoding fence result")
+	}
 	return true, out
 }
 
@@ -209,8 +211,10 @@ func (a *Agent) fenceTick(now time.Time) string {
 		state = FenceFenced
 	}
 	if a.FenceFile != "" {
-		doc, _ := json.Marshal(map[string]any{"state": state, "reason": f.Reason, "since_ms": f.SinceMs, "drain_until_ms": until, "wrote_at_ms": now.UnixMilli()})
-		if err := writeFile(a.FenceFile, doc, fileWrite{perm: 0o640, noSync: true}); err != nil {
+		doc, err := apiMarshal(map[string]any{"state": state, "reason": f.Reason, "since_ms": f.SinceMs, "drain_until_ms": until, "wrote_at_ms": now.UnixMilli()})
+		if err != nil {
+			a.logFailure("encode fence file "+a.FenceFile, err)
+		} else if err := writeFile(a.FenceFile, doc, fileWrite{perm: 0o640, noSync: true}); err != nil {
 			a.logf("cluster: writing the fence: %v", err)
 		}
 	}
@@ -248,21 +252,29 @@ func (a *Agent) dropFenced() {
 		if a.drops.done[uuid] {
 			continue
 		}
-		a.drops.done[uuid] = true
-		n++
+		complete := true
 		if a.SignalsDir != "" {
-			doc, _ := json.Marshal(map[string]string{"type": "drop", "uuid": uuid, "reason": "fenced"})
-			if err := writeFile(filepath.Join(a.SignalsDir, uuid), doc, fileWrite{perm: 0o644, noSync: true}); err != nil {
-				a.logf("cluster: fence: writing the drop signal: %v", err)
+			doc, err := apiMarshal(map[string]string{"type": "drop", "uuid": uuid, "reason": "fenced"})
+			if err == nil {
+				err = writeFile(filepath.Join(a.SignalsDir, uuid), doc, fileWrite{perm: 0o644, noSync: true})
+			}
+			if err != nil {
+				a.logFailure("write fence drop signal for "+uuid, err)
+				complete = false
 			}
 		}
 		if a.FanoutCtl != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, "http://fanout/connections/"+uuid, nil)
-			if res, err := fanoutClient(a.FanoutCtl).Do(req); err == nil {
-				res.Body.Close()
-			}
+			err := a.dropFanoutViewer(ctx, uuid)
 			cancel()
+			if err != nil {
+				a.logFailure("drop fenced fanout viewer "+uuid, err)
+				complete = false
+			}
+		}
+		if complete {
+			a.drops.done[uuid] = true
+			n++
 		}
 	}
 	for uuid := range a.drops.done {
@@ -369,6 +381,10 @@ func (a *Agent) resync(ctx context.Context, raw any) (bool, []byte) {
 		}
 		done = append(done, v.(string))
 	}
-	out, _ := json.Marshal(map[string]any{"result": true, "sections": done})
+	out, err := apiMarshal(map[string]any{"result": true, "sections": done})
+	if err != nil {
+		a.logFailure("encode resync result", err)
+		return false, []byte("refused: encoding resync result")
+	}
 	return true, out
 }

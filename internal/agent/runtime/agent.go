@@ -3,7 +3,6 @@ package clusteragent
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -338,7 +337,21 @@ var ErrStop = errors.New("clusteragent: stopped by MAIN")
 // quarantined) asks again; MAIN allows one attempt a minute.
 var RekeyPoll = 60 * time.Second
 
+var (
+	agentCall    = (*Client).Call
+	agentRekey   = (*Client).Rekey
+	agentRefresh = (*Client).Refresh
+	agentSleep   = sleep
+)
+
 func (a *Agent) logf(format string, args ...any) {
+	safe := append([]any(nil), args...)
+	for i, arg := range safe {
+		if err, ok := arg.(error); ok {
+			safe[i] = runtimeErrorText(err)
+		}
+	}
+	args = safe
 	if a.Logf != nil {
 		a.Logf(format, args...)
 	} else {
@@ -346,8 +359,14 @@ func (a *Agent) logf(format string, args ...any) {
 	}
 }
 
+var readBootID = os.ReadFile
+
 func bootID() string {
-	b, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	b, err := readBootID("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		logRuntimeError(nil, "read boot identity", err)
+		return ""
+	}
 	return strings.TrimSpace(string(b))
 }
 
@@ -358,10 +377,14 @@ func (a *Agent) identity() map[string]any {
 // assetArch names this machine as the xc_agent release assets do
 // (xc_agent-linux-<arch>), which MAIN shows beside the agent's version.
 func assetArch() string {
-	if runtime.GOARCH == "arm" {
+	return releaseArch(runtime.GOARCH)
+}
+
+func releaseArch(arch string) string {
+	if arch == "arm" {
 		return "armv7"
 	}
-	return runtime.GOARCH
+	return arch
 }
 
 // heartbeatEvery is the pace MAIN's policy asks for (heartbeat_sec), else the
@@ -410,7 +433,7 @@ func (a *Agent) recover(ctx context.Context) error {
 	}
 	backoff := 5 * time.Second
 	for {
-		tok, err := a.Client.Rekey(ctx, a.identity())
+		tok, err := agentRekey(a.Client, ctx, a.identity())
 		if err == nil {
 			a.logf("cluster: re-keyed (epoch %d)", tok.Epoch)
 			a.kickLease() // the lease the new token came with
@@ -436,7 +459,7 @@ func (a *Agent) recover(ctx context.Context) error {
 			backoff = min(backoff*2, 5*time.Minute)
 		}
 		a.logf("cluster: re-key: %v (retry in %s)", err, wait)
-		if !sleep(ctx, jitter(wait)) {
+		if !agentSleep(ctx, jitter(wait)) {
 			return ctx.Err()
 		}
 	}
@@ -480,12 +503,19 @@ func (a *Agent) publish(r *Reply) {
 	if features != nil {
 		doc["features"] = features
 	}
-	b, _ := json.Marshal(doc)
+	b, err := apiMarshal(doc)
+	if err != nil {
+		a.logFailure("encode flows", err)
+		return
+	}
 	if string(b) == a.flowsSeen {
 		// Unchanged: touch it, so the PHP side knows the agent is alive and
 		// keeps spooling events (EventSpool::STALE_AFTER).
 		now := time.Now()
-		os.Chtimes(a.FlowsFile, now, now)
+		if err := os.Chtimes(a.FlowsFile, now, now); err != nil {
+			a.logFailure("refresh flows "+a.FlowsFile, err)
+			a.flowsSeen = ""
+		}
 		return
 	}
 	if err := writeFile(a.FlowsFile, b, fileWrite{perm: 0o640}); err != nil {
@@ -503,10 +533,14 @@ func (a *Agent) publish(r *Reply) {
 // called when MAIN stops the node.
 func (a *Agent) Unpublish() {
 	if a.FlowsFile != "" {
-		os.Remove(a.FlowsFile)
+		if err := apiRemove(a.FlowsFile); err != nil && !os.IsNotExist(err) {
+			a.logFailure("unpublish flows "+a.FlowsFile, err)
+		}
 	}
 	if a.LeaseFile != "" {
-		os.Remove(a.LeaseFile)
+		if err := apiRemove(a.LeaseFile); err != nil && !os.IsNotExist(err) {
+			a.logFailure("unpublish lease "+a.LeaseFile, err)
+		}
 	}
 }
 
@@ -530,7 +564,7 @@ func (a *Agent) Start(ctx context.Context) (*Reply, error) {
 	st := a.Client.State
 	if !st.Enrolled {
 		var r Reply
-		if err := a.Client.Call(ctx, "enrol_complete", a.identity(), &r, true); err != nil {
+		if err := agentCall(a.Client, ctx, "enrol_complete", a.identity(), &r, true); err != nil {
 			return nil, err
 		}
 		st.mu.Lock()
@@ -549,7 +583,7 @@ func (a *Agent) Start(ctx context.Context) (*Reply, error) {
 	hello["features"] = a.features()
 	// The policy whose main_urls the agent dials (adopted, never merely seen).
 	hello["policy_ver"] = st.policyVer()
-	if err := a.Client.Call(ctx, "hello", hello, &r, false); err != nil {
+	if err := agentCall(a.Client, ctx, "hello", hello, &r, false); err != nil {
 		return nil, err
 	}
 	a.apply(&r)
@@ -633,7 +667,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			// FENCED: ask again at the heartbeat's pace, so the kills MAIN
 			// sends with its refusal keep coming (sealed.go).
 			a.setFenced(true)
-			if !sleep(ctx, interval) {
+			if !agentSleep(ctx, interval) {
 				return ctx.Err()
 			}
 			continue
@@ -648,13 +682,13 @@ func (a *Agent) Run(ctx context.Context) error {
 			// MAIN is busy, not failing: come back when it says, with no
 			// longer backoff.
 			a.logf("cluster: start: %v (retry in %s)", err, w)
-			if !sleep(ctx, w) {
+			if !agentSleep(ctx, w) {
 				return ctx.Err()
 			}
 			continue
 		}
 		a.logf("cluster: start: %v (retry in %s)", err, backoff)
-		if !sleep(ctx, backoff) {
+		if !agentSleep(ctx, backoff) {
 			return ctx.Err()
 		}
 		backoff = min(backoff*2, time.Minute)
@@ -718,17 +752,12 @@ func (a *Agent) Run(ctx context.Context) error {
 			for tick := 1; ; tick++ {
 				select {
 				case <-ctx.Done():
-					a.Registry.Save()
+					if err := a.Registry.Save(); err != nil {
+						a.logFailure("save registry at shutdown", err)
+					}
 					return
 				case <-t.C:
-					if tick%5 == 0 && a.flows.Load()&FlowConnections != 0 {
-						if n := a.Registry.Reap(HLSReapAfter); n > 0 {
-							a.logf("cluster: ended %d idle HLS viewer(s)", n)
-						}
-					}
-					if err := a.Registry.Save(); err != nil {
-						a.logf("cluster: saving the connection registry: %v", err)
-					}
+					a.registryTick(tick)
 				}
 			}
 		}()
@@ -849,7 +878,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 			a.logf("cluster: heartbeat: %v", err)
 			a.httpsTrouble(err)
-			if w, ok := busyWait(err); ok && !sleep(ctx, w) {
+			if w, ok := busyWait(err); ok && !agentSleep(ctx, w) {
 				// MAIN is starting: its silence clock starts when it is ready.
 				return ctx.Err()
 			}
@@ -875,6 +904,17 @@ func (a *Agent) Run(ctx context.Context) error {
 		if r.State == "quarantined" {
 			a.logf("cluster: MAIN has quarantined this node; an admin must decide")
 		}
+	}
+}
+
+func (a *Agent) registryTick(tick int) {
+	if tick%5 == 0 && a.flows.Load()&FlowConnections != 0 {
+		if n := a.Registry.Reap(HLSReapAfter); n > 0 {
+			a.logf("cluster: ended %d idle HLS viewer(s)", n)
+		}
+	}
+	if err := a.Registry.Save(); err != nil {
+		a.logf("cluster: saving the connection registry: %v", err)
 	}
 }
 
@@ -944,7 +984,7 @@ func (a *Agent) refreshLater(ctx context.Context) {
 // refresh asks MAIN for the next token: on success the backoff ends and the
 // lease the token came with is kept; a fatal refusal stops the agent.
 func (a *Agent) refresh(ctx context.Context) error {
-	if _, err := a.Client.Refresh(ctx); err != nil {
+	if _, err := agentRefresh(a.Client, ctx); err != nil {
 		if fatal(err) {
 			a.stop(err)
 			return err
@@ -981,8 +1021,12 @@ func (a *Agent) rotateNow(ctx context.Context) (bool, []byte) {
 		a.logf("cluster: token.rotate_now: %v", err)
 		return false, []byte("refresh failed: " + err.Error())
 	}
-	tok, _ := a.Client.Current()
-	return true, []byte(fmt.Sprintf("rotated to epoch %d", tok.Epoch))
+	tok, ok := a.Client.Current()
+	if !ok || tok == nil {
+		a.logFailure("report token rotation", ErrNoEpoch)
+		return false, []byte("rotated token is not currently usable")
+	}
+	return true, fmt.Appendf(nil, "rotated to epoch %d", tok.Epoch)
 }
 
 // setFenced notes whether MAIN refuses the session for want of a licence.
@@ -1054,7 +1098,7 @@ func (a *Agent) helloLater(ctx context.Context, why string) {
 				backoff = min(backoff*2, time.Minute)
 			}
 			a.logf("cluster: hello (%s): %v (retry in %s)", why, err, wait)
-			if !sleep(ctx, wait) {
+			if !agentSleep(ctx, wait) {
 				return
 			}
 		}
@@ -1097,7 +1141,7 @@ func (a *Agent) Heartbeat(ctx context.Context) (*Reply, error) {
 		payload["conn_digest"] = a.Registry.Digest()
 	}
 	var r Reply
-	if err := a.Client.Call(ctx, "heartbeat", payload, &r, false); err != nil {
+	if err := agentCall(a.Client, ctx, "heartbeat", payload, &r, false); err != nil {
 		return nil, err
 	}
 	a.lastBeatMs.Store(time.Now().UnixMilli())

@@ -100,15 +100,24 @@ func (a *Agent) Status(now time.Time) map[string]any {
 	return doc
 }
 
+var statusSpooled = (*laneSpool).spooled
+
 // laneStatus measures one lane's spool: its complete files, their bytes and
 // the oldest one's age, and the batch in flight.
+
 func (a *Agent) laneStatus(lane Lane) LaneStatus {
 	ls := &laneSpool{lane: lane, dir: filepath.Join(a.SpoolDir, lane.Name), state: filepath.Join(a.SpoolDir, lane.Name+".inflight")}
 	out := LaneStatus{Name: lane.Name, Cursor: a.cursor(lane.Name)}
-	entries, _ := ls.spooled()
+	entries, err := statusSpooled(ls)
+	if err != nil {
+		a.logFailure("list event lane "+lane.Name, err)
+	}
 	for _, e := range entries {
 		info, err := e.Info()
 		if err != nil {
+			if !os.IsNotExist(err) {
+				a.logFailure("stat event lane entry "+e.Name(), err)
+			}
 			continue // deleted since the listing
 		}
 		out.Files++
@@ -119,9 +128,13 @@ func (a *Agent) laneStatus(lane Lane) LaneStatus {
 	}
 	if b, err := os.ReadFile(ls.state); err == nil {
 		var fl inflight
-		if json.Unmarshal(b, &fl) == nil {
+		if err := json.Unmarshal(b, &fl); err != nil {
+			a.logFailure("decode event lane inflight "+lane.Name, err)
+		} else {
 			out.Inflight = fl.Count
 		}
+	} else if !os.IsNotExist(err) {
+		a.logFailure("read event lane inflight "+lane.Name, err)
 	}
 	return out
 }

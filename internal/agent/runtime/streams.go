@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -237,7 +238,12 @@ func (a *Agent) serveStreamsSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"synced":true}`))
+	body := []byte(`{"synced":true}`)
+	n, err := w.Write(body)
+	if err == nil && n != len(body) {
+		err = io.ErrShortWrite
+	}
+	a.logFailure("write streams sync response", err)
 }
 
 // SyncStreams brings the streams section up to date: a delta, a full pass
@@ -308,6 +314,8 @@ func (a *Agent) resyncEvery() time.Duration {
 }
 
 // streamSync is one SyncStreams run, streamsMu held.
+var writeStreamsStateFile = writeFileMode
+
 type streamSync struct {
 	a       *Agent
 	dir     string
@@ -505,7 +513,10 @@ func (a *Agent) streamHashes(dir string, from int64) (map[string]string, int64) 
 
 // heldStreams lists the ids of streams/<id>.json, ascending.
 func heldStreams(dir string) []int64 {
-	entries, _ := os.ReadDir(streamsDir(dir))
+	entries, err := os.ReadDir(streamsDir(dir))
+	if err != nil && !os.IsNotExist(err) {
+		logRuntimeError(nil, "list held streams "+streamsDir(dir), err)
+	}
 	var ids []int64
 	for _, e := range entries {
 		name, ok := strings.CutSuffix(e.Name(), ".json")
@@ -525,6 +536,9 @@ func heldStreams(dir string) []int64 {
 func storedStreamEtag(dir string, id int64) string {
 	b, err := os.ReadFile(filepath.Join(streamsDir(dir), strconv.FormatInt(id, 10)+".json"))
 	if err != nil {
+		if !os.IsNotExist(err) {
+			logRuntimeError(nil, fmt.Sprintf("read stream %d metadata", id), err)
+		}
 		return ""
 	}
 	var doc struct {
@@ -564,7 +578,10 @@ func (s *streamSync) apply(r *streamsReply) error {
 	if ts := s.a.tickets(); ts != nil {
 		m := map[int64]streamTickets{}
 		for _, c := range ok {
-			t, _ := s.a.parseTickets(c.id, c.tickets)
+			t, valid := s.a.parseTickets(c.id, c.tickets)
+			if !valid {
+				return fmt.Errorf("decode tickets for stream %d: invalid slot", c.id)
+			}
 			m[c.id] = t
 		}
 		for _, id := range r.Removed {
@@ -629,7 +646,9 @@ func (a *Agent) checkStream(e streamEntry) (checkedStream, error) {
 	var slot struct {
 		Tickets json.RawMessage `json:"tickets"`
 	}
-	json.Unmarshal(doc.Data, &slot)
+	if err := apiUnmarshal(doc.Data, &slot); err != nil {
+		return checkedStream{}, runtimeError("decode stream ticket slot", err)
+	}
 	return checkedStream{id: e.ID, sealed: sealed, json: append(out, '}'), tickets: slot.Tickets}, nil
 }
 

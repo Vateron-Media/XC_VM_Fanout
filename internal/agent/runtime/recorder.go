@@ -85,7 +85,9 @@ type recording struct {
 func (a *Agent) captureRecording(ctx context.Context, rec recording, dst io.Writer) int {
 	var key []byte
 	if a.LoopbackKeyFile != "" {
-		key, _ = os.ReadFile(a.LoopbackKeyFile)
+		var err error
+		key, err = os.ReadFile(a.LoopbackKeyFile)
+		logRuntimeError(a.Logf, "read recorder loopback key", err)
 	}
 	// The 32-byte lb1- key (config/cluster/loopback.key) MUST be provisioned by the
 	// install flow: with no/invalid key the token is "" and every recording 404s
@@ -174,9 +176,11 @@ func (a *Agent) finalizeRecording(ctx context.Context, rec recording, tsPath str
 // event (ContentSink::recordingState on a CONTENT-flow node): 1 recording, 2 done,
 // 3 failed. It also persists the status locally (recStatusDir) so the scheduler
 // does not re-record it before MAIN's replica catches up.
+var closeRecordingFile = (*os.File).Close
+
 func (a *Agent) spoolRecordingState(id int64, status int) {
 	a.markRecordingStatus(id, status)
-	_ = spoolP0(a.SpoolDir, []map[string]any{{"type": "recording.state", "d": map[string]any{"id": id, "status": status}}})
+	logRuntimeError(a.Logf, "spool recording "+strconv.FormatInt(id, 10)+" state", spoolP0(a.SpoolDir, []map[string]any{{"type": "recording.state", "d": map[string]any{"id": id, "status": status}}}))
 }
 
 // runRecording is the worker's body (RecordCommand::execute): a programme that
@@ -199,7 +203,7 @@ func (a *Agent) runRecording(ctx context.Context, rec recording) {
 	now := time.Now().Unix()
 	if !rec.Archive && (rec.Start-60 > now || now > rec.End) {
 		a.spoolRecordingState(rec.ID, 3) // not currently airing (RecordCommand lines 79–84)
-		_ = os.Remove(tsPath)
+		logRuntimeError(a.Logf, "remove recording capture", removeRuntimeFile(tsPath))
 		return
 	}
 	a.spoolRecordingState(rec.ID, 1)
@@ -209,18 +213,19 @@ func (a *Agent) runRecording(ctx context.Context, rec recording) {
 		return
 	}
 	st := a.captureRecording(ctx, rec, f)
-	_ = f.Close()
+	closeErr := closeRecordingFile(f)
+	logRuntimeError(a.Logf, "close recording capture", closeErr)
 	fi, serr := os.Stat(tsPath)
-	if st != http.StatusOK || serr != nil || fi.Size() == 0 {
+	if closeErr != nil || st != http.StatusOK || serr != nil || fi.Size() == 0 {
 		a.spoolRecordingState(rec.ID, 3)
-		_ = os.Remove(tsPath)
+		logRuntimeError(a.Logf, "remove recording capture", removeRuntimeFile(tsPath))
 		return
 	}
 	if _, err := a.finalizeRecording(ctx, rec, tsPath); err != nil {
 		a.spoolRecordingState(rec.ID, 3)
-		_ = os.Remove(tsPath)
+		logRuntimeError(a.Logf, "remove recording capture", removeRuntimeFile(tsPath))
 		return
 	}
 	a.spoolRecordingState(rec.ID, 2)
-	_ = os.Remove(tsPath)
+	logRuntimeError(a.Logf, "remove recording capture", removeRuntimeFile(tsPath))
 }

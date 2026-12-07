@@ -98,6 +98,30 @@ func TestWorkerSetDedups(t *testing.T) {
 	archiveWaitFor(t, func() bool { return !s.has(7) }, time.Second) // await cleanup for consistency
 }
 
+func TestWorkerSetStopAllExceptKeepsSelectedWorker(t *testing.T) {
+	s := newWorkerSet()
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	contexts := make(chan context.Context, 2)
+	for _, id := range []int64{1, 2} {
+		if !s.start(parent, id, func(ctx context.Context) {
+			contexts <- ctx
+			<-ctx.Done()
+		}) {
+			t.Fatal("worker was not started")
+		}
+	}
+	<-contexts
+	<-contexts
+	s.stopAllExcept(map[int64]bool{1: true})
+	archiveWaitFor(t, func() bool { return !s.has(2) }, time.Second)
+	if !s.has(1) || s.len() != 1 {
+		t.Fatal("selected worker was stopped")
+	}
+	s.stopAllExcept(nil)
+	archiveWaitFor(t, func() bool { return s.len() == 0 }, time.Second)
+}
+
 func TestWorkerSetStopCancels(t *testing.T) {
 	s := newWorkerSet()
 	done := make(chan struct{})

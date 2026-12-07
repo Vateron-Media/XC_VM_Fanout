@@ -3,6 +3,8 @@ package clusteragent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -157,15 +159,24 @@ func (a *Agent) leaseFenceTick() {
 func (a *Agent) dropFanoutViewers(drops *fenceDrops, why string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://fanout/connections", nil)
+	req, err := apiRequest(ctx, http.MethodGet, "http://fanout/connections", nil)
+	if err != nil {
+		a.logFailure("build fanout viewers request", err)
+		return
+	}
 	res, err := fanoutClient(a.FanoutCtl).Do(req)
 	if err != nil {
-		return // the fanout is not running: nothing it serves
+		a.logFailure("list fanout viewers", err)
+		return
 	}
 	var uuids []string
 	err = json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&uuids)
-	res.Body.Close()
-	if err != nil || res.StatusCode != http.StatusOK {
+	err = joinIOErrors(err, closeRuntimeResource(res.Body, "close fanout viewers response"))
+	if res.StatusCode != http.StatusOK {
+		err = errors.Join(err, fmt.Errorf("HTTP %d", res.StatusCode))
+	}
+	if err != nil {
+		a.logFailure("read fanout viewers", err)
 		return
 	}
 	drops.mu.Lock()
@@ -183,14 +194,15 @@ func (a *Agent) dropFanoutViewers(drops *fenceDrops, why string) {
 		if drops.done[uuid] {
 			continue
 		}
-		drops.done[uuid] = true
 		dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
-		req, _ := http.NewRequestWithContext(dctx, http.MethodDelete, "http://fanout/connections/"+uuid, nil)
-		if res, err := fanoutClient(a.FanoutCtl).Do(req); err == nil {
-			res.Body.Close()
-			n++
-		}
+		err := a.dropFanoutViewer(dctx, uuid)
 		dcancel()
+		if err != nil {
+			a.logFailure("drop fanout viewer "+uuid, err)
+			continue
+		}
+		drops.done[uuid] = true
+		n++
 	}
 	for uuid := range drops.done {
 		if !seen[uuid] {
@@ -200,4 +212,20 @@ func (a *Agent) dropFanoutViewers(drops *fenceDrops, why string) {
 	if n > 0 {
 		a.logf("cluster: %s fence: dropped %d fanout viewer(s)", why, n)
 	}
+}
+
+func (a *Agent) dropFanoutViewer(ctx context.Context, uuid string) (err error) {
+	req, err := apiRequest(ctx, http.MethodDelete, "http://fanout/connections/"+uuid, nil)
+	if err != nil {
+		return runtimeError("build fanout drop request", err)
+	}
+	res, err := fanoutClient(a.FanoutCtl).Do(req)
+	if err != nil {
+		return runtimeError("send fanout drop", err)
+	}
+	defer func() { err = joinIOErrors(err, closeRuntimeResource(res.Body, "close fanout drop response")) }()
+	if (res.StatusCode < 200 || res.StatusCode >= 300) && res.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("drop fanout viewer: HTTP %d", res.StatusCode)
+	}
+	return nil
 }

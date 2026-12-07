@@ -14,7 +14,7 @@ import (
 // the server id is part of it; the md5 only names the record, it protects nothing.
 func rtmpUUID(serverID int64, clientID string) string {
 	// nosemgrep: go.lang.security.audit.crypto.use_of_weak_crypto.use-of-md5
-	return fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("%d/%s", serverID, clientID))))
+	return fmt.Sprintf("%x", md5.Sum(fmt.Appendf(nil, "%d/%s", serverID, clientID)))
 }
 
 // rtmpAdmissionHeader builds the X-XCVM-Admission header the agent's admit gate
@@ -22,13 +22,15 @@ func rtmpUUID(serverID int64, clientID string) string {
 // a plain register) when the line is unlimited or the node is not active; else
 // the line, limit, stream and addr, plus MAIN's adm claim and mint when valid so
 // the agent admits without a second conn_admit call.
-func (a *Agent) rtmpAdmissionHeader(reply rtmpAuthReply, rec map[string]any, streamID int64) string {
+var marshalRTMPAdmission = json.Marshal
+
+func (a *Agent) rtmpAdmissionHeader(reply rtmpAuthReply, rec map[string]any, streamID int64) (string, error) {
 	max := reply.User.MaxConnections
 	if max <= 0 {
-		return ""
+		return "", nil
 	}
 	if s, _ := a.state.Load().(string); s != "active" {
-		return ""
+		return "", nil
 	}
 	doc := map[string]any{
 		"line_id":         reply.User.ID,
@@ -44,8 +46,11 @@ func (a *Agent) rtmpAdmissionHeader(reply rtmpAuthReply, rec map[string]any, str
 	if m, ok := rec["mint"].(string); ok && m != "" {
 		doc["mint"] = m
 	}
-	b, _ := json.Marshal(doc)
-	return string(b)
+	b, err := marshalRTMPAdmission(doc)
+	if err != nil {
+		return "", runtimeError("encode RTMP admission", err)
+	}
+	return string(b), nil
 }
 
 // openRtmpRecord opens the RTMP viewer's connection record in the registry,
@@ -78,7 +83,12 @@ func (a *Agent) openRtmpRecord(ctx context.Context, n *rtmpNotify, reply rtmpAut
 	if t := reply.Token; t != nil && t.AdmUUID != "" && t.Prf != nil {
 		rec["mint"] = fmt.Sprintf("%s.%d.%s", t.AdmUUID, t.Prf.Iat, t.Prf.P)
 	}
-	if header := a.rtmpAdmissionHeader(reply, rec, streamID); header != "" {
+	header, err := a.rtmpAdmissionHeader(reply, rec, streamID)
+	if err != nil {
+		logRuntimeError(a.Logf, "rtmp admission "+uuid, err)
+		return false
+	}
+	if header != "" {
 		if reason := a.admit(ctx, time.Now(), uuid, rec, header); reason != "" {
 			if a.Logf != nil {
 				a.Logf("rtmp: admission refused %s: %s", uuid, reason)
@@ -114,5 +124,5 @@ func (a *Agent) closeRtmpRecord(clientID string) {
 	}
 	ended["hls_end"] = 1
 	ended["hls_last_read"] = a.Client.MainNowMs() / 1000
-	_ = a.Registry.Put(uuid, ended)
+	logRuntimeError(a.Logf, "rtmp close record "+uuid, a.Registry.Put(uuid, ended))
 }

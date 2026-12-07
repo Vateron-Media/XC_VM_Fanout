@@ -1,6 +1,7 @@
 package clusteragent
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,8 @@ import (
 // the playlist cache. Pure filesystem; no DB.
 
 // tmpKeep are the per-basename max-age overrides (seconds); everything else is 600.
+var tmpReadDir = os.ReadDir
+
 var tmpKeep = map[string]int64{
 	"fanout_binary_check":     172800,
 	"xcvm_core_check":         172800,
@@ -52,10 +55,14 @@ func cronLockPinnedHeld(path string) bool {
 func (a *Agent) sweepTmp() error {
 	dirs := []string{a.TmpRoot, a.cronsDir(), a.divergenceTmpDir(), a.floodTmpDir(), a.ministraTmpDir(), a.signalsTmpDir(), a.logsTmpDir()}
 	now := time.Now()
+	var result error
 	for _, d := range dirs {
-		ents, err := os.ReadDir(d)
+		ents, err := tmpReadDir(d)
 		if err != nil {
-			continue // a missing dir has nothing to sweep (PHP mkdirs it; immaterial here)
+			if !os.IsNotExist(err) {
+				result = errors.Join(result, runtimeError("list temporary directory "+d, err))
+			}
+			continue
 		}
 		for _, e := range ents {
 			if e.IsDir() {
@@ -65,17 +72,20 @@ func (a *Agent) sweepTmp() error {
 			full := filepath.Join(d, name)
 			fi, err := e.Info()
 			if err != nil {
+				if !os.IsNotExist(err) {
+					result = errors.Join(result, runtimeError("stat temporary file "+full, err))
+				}
 				continue
 			}
 			if int64(now.Sub(fi.ModTime()).Seconds()) >= tmpMaxAge(name) &&
 				!strings.Contains(strings.ToLower(name), "ministra_") &&
 				!keepsCronLock(full) {
-				_ = os.Remove(full)
+				result = errors.Join(result, removeRuntimeFile(full))
 			}
 		}
 	}
 	a.prunePlaylists(now)
-	return nil
+	return result
 }
 
 // prunePlaylists ports TmpCronJob's PLAYLIST_PATH prune: delete files whose age
@@ -90,8 +100,11 @@ func (a *Agent) prunePlaylists(now time.Time) {
 	if !ok {
 		return
 	}
-	ents, err := os.ReadDir(a.PlaylistDir)
+	ents, err := tmpReadDir(a.PlaylistDir)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			logRuntimeError(a.Logf, "list playlist cache", err)
+		}
 		return
 	}
 	for _, e := range ents {
@@ -100,10 +113,13 @@ func (a *Agent) prunePlaylists(now time.Time) {
 		}
 		fi, err := e.Info()
 		if err != nil {
+			if !os.IsNotExist(err) {
+				logRuntimeError(a.Logf, "stat playlist cache entry "+e.Name(), err)
+			}
 			continue
 		}
 		if int64(now.Sub(fi.ModTime()).Seconds()) >= cp {
-			_ = os.Remove(filepath.Join(a.PlaylistDir, e.Name()))
+			logRuntimeError(a.Logf, "remove cached playlist", removeRuntimeFile(filepath.Join(a.PlaylistDir, e.Name())))
 		}
 	}
 }

@@ -5,6 +5,10 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -94,29 +98,50 @@ func (s *Sampler) Sample(now time.Time) {
 	cpu, cpuOK := s.cpuTimes()
 	cores, name := s.cpuInfo()
 	out["cpu_cores"], out["cpu_name"] = cores, name
-	if b, err := os.ReadFile(filepath.Join(s.Proc, "loadavg")); err == nil {
+	if b, ok := s.readHost("loadavg"); ok {
 		if f := strings.Fields(string(b)); len(f) >= 3 {
 			l := make([]float64, 3)
+			valid := true
 			for i := range l {
-				l[i], _ = strconv.ParseFloat(f[i], 64)
+				v, err := strconv.ParseFloat(f[i], 64)
+				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+					log.Printf("telemetry: parse loadavg path=%s: invalid load field %d", filepath.Join(s.Proc, "loadavg"), i)
+					valid = false
+					break
+				}
+				l[i] = v
 			}
-			out["load"] = l
+			if valid {
+				out["load"] = l
+			}
+		} else {
+			log.Printf("telemetry: parse loadavg path=%s: missing load fields", filepath.Join(s.Proc, "loadavg"))
 		}
 	}
 	total, avail := s.memInfo()
-	out["mem_total_kb"], out["mem_avail_kb"] = total, avail
+	if total >= 0 && avail >= 0 {
+		out["mem_total_kb"], out["mem_avail_kb"] = total, avail
+	}
 	var st syscall.Statfs_t
-	if syscall.Statfs(s.Home, &st) == nil {
+	if err := syscall.Statfs(s.Home, &st); err == nil {
 		out["disk_total"] = st.Blocks * uint64(st.Bsize)
 		out["disk_free"] = st.Bavail * uint64(st.Bsize)
+	} else {
+		log.Printf("telemetry: stat filesystem path=%s: %v", s.Home, err)
 	}
-	if b, err := os.ReadFile(filepath.Join(s.Proc, "sys/kernel/osrelease")); err == nil {
+	if b, ok := s.readHost("sys/kernel/osrelease"); ok {
 		out["kernel"] = strings.TrimSpace(string(b))
 	}
-	if b, err := os.ReadFile(filepath.Join(s.Proc, "uptime")); err == nil {
+	if b, ok := s.readHost("uptime"); ok {
 		if f := strings.Fields(string(b)); len(f) > 0 {
-			up, _ := strconv.ParseFloat(f[0], 64)
-			out["uptime_s"] = int64(up)
+			up, err := strconv.ParseFloat(f[0], 64)
+			if err != nil || math.IsNaN(up) || math.IsInf(up, 0) || up < 0 || up >= float64(math.MaxInt64) {
+				log.Printf("telemetry: parse uptime path=%s: invalid uptime", filepath.Join(s.Proc, "uptime"))
+			} else {
+				out["uptime_s"] = int64(up)
+			}
+		} else {
+			log.Printf("telemetry: parse uptime path=%s: missing uptime", filepath.Join(s.Proc, "uptime"))
 		}
 	}
 	producers, phpPIDs, fpmMaster := s.processes()
@@ -175,27 +200,59 @@ func (s *Sampler) Sample(now time.Time) {
 	s.last = out
 }
 
-func (s *Sampler) cpuTimes() (cpuTimes, bool) {
-	f, err := os.Open(filepath.Join(s.Proc, "stat"))
+func (s *Sampler) readHost(name string) ([]byte, bool) {
+	path := filepath.Join(s.Proc, name)
+	b, err := os.ReadFile(path)
 	if err != nil {
+		log.Printf("telemetry: read host statistics path=%s: %v", path, err)
+		return nil, false
+	}
+	return b, true
+}
+
+var openCPUStat = func(path string) (io.ReadCloser, error) { return os.Open(path) }
+
+func (s *Sampler) cpuTimes() (cpuTimes, bool) {
+	path := filepath.Join(s.Proc, "stat")
+	f, err := openCPUStat(path)
+	if err != nil {
+		log.Printf("telemetry: open CPU statistics path=%s: %v", path, err)
 		return cpuTimes{}, false
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			log.Printf("telemetry: close CPU statistics path=%s: %v", path, err)
+		}
+	}()
 	sc := bufio.NewScanner(f)
 	if !sc.Scan() {
+		if err := sc.Err(); err != nil {
+			log.Printf("telemetry: read CPU statistics path=%s: %v", path, err)
+		} else {
+			log.Printf("telemetry: parse CPU statistics path=%s: empty file", path)
+		}
 		return cpuTimes{}, false
 	}
 	x := strings.Fields(sc.Text())
 	if len(x) < 5 || x[0] != "cpu" {
+		log.Printf("telemetry: parse CPU statistics path=%s: missing aggregate counters", path)
 		return cpuTimes{}, false
 	}
-	n := func(i int) uint64 { v, _ := strconv.ParseUint(x[i], 10, 64); return v }
-	return cpuTimes{user: n(1), nice: n(2), sys: n(3), idle: n(4)}, true
+	var n [4]uint64
+	for i := range n {
+		v, err := strconv.ParseUint(x[i+1], 10, 64)
+		if err != nil {
+			log.Printf("telemetry: parse CPU statistics path=%s: invalid counter %d", path, i)
+			return cpuTimes{}, false
+		}
+		n[i] = v
+	}
+	return cpuTimes{user: n[0], nice: n[1], sys: n[2], idle: n[3]}, true
 }
 
 func (s *Sampler) cpuInfo() (int, string) {
-	b, err := os.ReadFile(filepath.Join(s.Proc, "cpuinfo"))
-	if err != nil {
+	b, ok := s.readHost("cpuinfo")
+	if !ok {
 		return 0, ""
 	}
 	cores, name := 0, ""
@@ -217,22 +274,34 @@ func (s *Sampler) cpuInfo() (int, string) {
 }
 
 func (s *Sampler) memInfo() (total, avail int64) {
-	b, err := os.ReadFile(filepath.Join(s.Proc, "meminfo"))
-	if err != nil {
+	b, ok := s.readHost("meminfo")
+	if !ok {
 		return 0, 0
 	}
+	seenTotal, seenAvail := false, false
 	for _, line := range strings.Split(string(b), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 2 {
 			continue
 		}
-		v, _ := strconv.ParseInt(f[1], 10, 64)
+		if f[0] != "MemTotal:" && f[0] != "MemAvailable:" {
+			continue
+		}
+		v, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil || v < 0 {
+			log.Printf("telemetry: parse memory statistics path=%s: invalid %s", filepath.Join(s.Proc, "meminfo"), f[0])
+			return -1, -1 // An invalid measurement must not become a reported zero.
+		}
 		switch f[0] {
 		case "MemTotal:":
-			total = v
+			total, seenTotal = v, true
 		case "MemAvailable:":
-			avail = v
+			avail, seenAvail = v, true
 		}
+	}
+	if !seenTotal || !seenAvail {
+		log.Printf("telemetry: parse memory statistics path=%s: missing memory counters", filepath.Join(s.Proc, "meminfo"))
+		return -1, -1
 	}
 	return total, avail
 }
@@ -243,6 +312,7 @@ func (s *Sampler) memInfo() (total, avail int64) {
 func (s *Sampler) processes() (producers int, php []int, fpmMaster bool) {
 	entries, err := os.ReadDir(s.Proc)
 	if err != nil {
+		log.Printf("telemetry: list processes path=%s: %v", s.Proc, err)
 		return 0, nil, false
 	}
 	php = []int{}
@@ -251,8 +321,15 @@ func (s *Sampler) processes() (producers int, php []int, fpmMaster bool) {
 		if err != nil {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(s.Proc, e.Name(), "cmdline"))
-		if err != nil || len(raw) == 0 {
+		path := filepath.Join(s.Proc, e.Name(), "cmdline")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				log.Printf("telemetry: read process command path=%s: %v", path, err)
+			}
+			continue
+		}
+		if len(raw) == 0 {
 			continue
 		}
 		argv := bytes.Split(bytes.TrimRight(raw, "\x00"), []byte{0})
@@ -273,8 +350,8 @@ func (s *Sampler) processes() (producers int, php []int, fpmMaster bool) {
 
 func (s *Sampler) netCounters() map[string]netCounters {
 	out := map[string]netCounters{}
-	b, err := os.ReadFile(filepath.Join(s.Proc, "net/dev"))
-	if err != nil {
+	b, ok := s.readHost("net/dev")
+	if !ok {
 		return out
 	}
 	lines := strings.Split(string(b), "\n")
@@ -285,10 +362,23 @@ func (s *Sampler) netCounters() map[string]netCounters {
 		}
 		f := strings.Fields(rest)
 		if len(f) < 16 {
+			log.Printf("telemetry: parse network counters path=%s interface=%s: missing counters", filepath.Join(s.Proc, "net/dev"), strings.TrimSpace(name))
 			continue
 		}
-		n := func(i int) uint64 { v, _ := strconv.ParseUint(f[i], 10, 64); return v }
-		out[strings.TrimSpace(name)] = netCounters{rxBytes: n(0), rxPackets: n(1), rxErrs: n(2), txBytes: n(8), txPackets: n(9), txErrs: n(10)}
+		var n [6]uint64
+		valid := true
+		for i, field := range []int{0, 1, 2, 8, 9, 10} {
+			v, err := strconv.ParseUint(f[field], 10, 64)
+			if err != nil {
+				log.Printf("telemetry: parse network counters path=%s interface=%s: invalid counter %d", filepath.Join(s.Proc, "net/dev"), strings.TrimSpace(name), field)
+				valid = false
+				break
+			}
+			n[i] = v
+		}
+		if valid {
+			out[strings.TrimSpace(name)] = netCounters{rxBytes: n[0], rxPackets: n[1], rxErrs: n[2], txBytes: n[3], txPackets: n[4], txErrs: n[5]}
+		}
 	}
 	return out
 }
@@ -296,9 +386,17 @@ func (s *Sampler) netCounters() map[string]netCounters {
 func (s *Sampler) speed(iface string) int64 {
 	b, err := os.ReadFile(filepath.Join(s.SysNet, iface, "speed"))
 	if err != nil {
+		// Virtual and down interfaces commonly have no supported speed attribute.
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.EOPNOTSUPP) {
+			log.Printf("telemetry: read interface speed path=%s: %v", filepath.Join(s.SysNet, iface, "speed"), err)
+		}
 		return 0
 	}
-	v, _ := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	v, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		log.Printf("telemetry: parse interface speed path=%s: invalid speed", filepath.Join(s.SysNet, iface, "speed"))
+		return 0 // Legacy speed=0 explicitly means unknown/unsupported.
+	}
 	return max(v, 0)
 }
 
@@ -308,15 +406,29 @@ func (s *Sampler) local(now time.Time) map[string]any {
 		return nil
 	}
 	fi, err := os.Stat(s.LocalFile)
-	if err != nil || now.Sub(fi.ModTime()) > 10*time.Second || fi.Size() > 64<<10 {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("telemetry: stat local statistics path=%s: %v", s.LocalFile, err)
+		}
+		return nil
+	}
+	if now.Sub(fi.ModTime()) > 10*time.Second {
+		return nil
+	}
+	if fi.Size() > 64<<10 {
+		log.Printf("telemetry: read local statistics path=%s: exceeds size limit", s.LocalFile)
 		return nil
 	}
 	b, err := os.ReadFile(s.LocalFile)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("telemetry: read local statistics path=%s: %v", s.LocalFile, err)
+		}
 		return nil
 	}
 	var doc map[string]any
-	if json.Unmarshal(b, &doc) != nil {
+	if err := json.Unmarshal(b, &doc); err != nil {
+		log.Printf("telemetry: parse local statistics path=%s: invalid JSON", s.LocalFile)
 		return nil
 	}
 	return doc

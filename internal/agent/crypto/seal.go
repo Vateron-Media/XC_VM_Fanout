@@ -66,12 +66,15 @@ func sealKey(shared, ephPub, rcptPub []byte, purpose string) []byte {
 	return hkdf(shared, salt, []byte("xcvm/seal/v1/"+purpose), 32)
 }
 
+var newGCM = cipher.NewGCM
+var x25519Public = X25519Public
+
 func gcm(key []byte) (cipher.AEAD, error) {
 	b, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	return cipher.NewGCM(b)
+	return newGCM(b)
 }
 
 // Seal seals plaintext to rcptPub for a purpose and context.
@@ -92,7 +95,7 @@ func SealWith(ephSk, nonce, rcptPub []byte, purpose, context string, plaintext [
 	if len(ephSk) != 32 || len(nonce) != 12 || len(rcptPub) != 32 {
 		return nil, errors.New("clustercrypto: SEAL key or nonce length")
 	}
-	ephPub, err := X25519Public(ephSk)
+	ephPub, err := x25519Public(ephSk)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +122,7 @@ func Open(rcptSk []byte, purpose, context string, sealed []byte) ([]byte, error)
 	if err != nil {
 		return nil, ErrOpen
 	}
-	rcptPub, err := X25519Public(rcptSk)
+	rcptPub, err := x25519Public(rcptSk)
 	if err != nil {
 		return nil, ErrOpen
 	}

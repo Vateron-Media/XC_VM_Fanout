@@ -91,7 +91,7 @@ func (c *Client) answered(base string) {
 	if !current {
 		c.fellBack.Store(true)
 	}
-	_ = err // kept in memory: the next write of the state file carries it
+	logRuntimeError(nil, "save confirmed MAIN URL set", err) // The next state write retries the in-memory set.
 }
 
 // HTTPSAnswered reports whether MAIN has answered this agent over HTTPS since

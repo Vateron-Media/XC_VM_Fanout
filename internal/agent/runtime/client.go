@@ -200,7 +200,7 @@ func NewClient(st *State, agent string) *Client {
 		now:      time.Now,
 	}
 	for _, e := range st.Epochs {
-		c.openEpoch(e)
+		logRuntimeError(nil, fmt.Sprintf("open persisted token epoch %d", e.Epoch), c.openEpoch(e))
 	}
 	st.mu.Lock()
 	c.clock.resume(st.MainSeenMs, st.MainAnchor)
@@ -430,7 +430,7 @@ func (c *Client) Refresh(ctx context.Context) (*cc.Token, error) {
 	}
 	c.State.mu.Lock()
 	if len(c.State.PendingEphSk) != 32 {
-		sk, _, err := cc.NewX25519()
+		sk, _, err := newEphemeralKey()
 		if err != nil {
 			c.State.mu.Unlock()
 			return nil, err
@@ -443,7 +443,7 @@ func (c *Client) Refresh(ctx context.Context) (*cc.Token, error) {
 	}
 	ephSk := append([]byte{}, c.State.PendingEphSk...)
 	c.State.mu.Unlock()
-	ephPub, err := cc.X25519Public(ephSk)
+	ephPub, err := x25519Public(ephSk)
 	if err != nil {
 		return nil, err
 	}

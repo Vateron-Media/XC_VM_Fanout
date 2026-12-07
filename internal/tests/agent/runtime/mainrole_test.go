@@ -287,7 +287,7 @@ func TestNewMainAgentNeedsAWholeIdentity(t *testing.T) {
 // as MAIN's agent: main.json, the servers section with MAIN's entry and the
 // tickets naming MAIN, each verified as the proxy verifies it. Opt-in:
 //
-//	XCVM_PANEL_DIR=/path/to/XC_VM go test ./internal/agent/runtime -run InteropMain -v
+//	XCVM_PANEL_DIR=/path/to/XC_VM GOWORK=off go run ./internal/tests test ./internal/agent/runtime -run InteropMain -v
 func TestInteropMainDataPlane(t *testing.T) {
 	panel := os.Getenv("XCVM_PANEL_DIR")
 	if panel == "" {

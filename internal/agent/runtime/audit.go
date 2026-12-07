@@ -3,6 +3,7 @@ package clusteragent
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -36,20 +37,34 @@ func (a *Agent) readAudit() map[string]any {
 	}
 	f, err := os.Open(path)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			a.logFailure("open audit "+path, err)
+		}
 		return nil
 	}
-	defer f.Close()
+	defer a.closeResource(f, "close audit "+path)
 	b, err := io.ReadAll(io.LimitReader(f, MaxAuditBytes+1))
-	if err != nil || len(b) > MaxAuditBytes {
+	if err != nil {
+		a.logFailure("read audit "+path, err)
+		return nil
+	}
+	if len(b) > MaxAuditBytes {
+		a.logFailure("read audit "+path, errors.New("audit exceeds byte limit"))
 		return nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber() // counts pass through exactly
 	var doc map[string]any
-	if dec.Decode(&doc) != nil || doc == nil {
+	if err := dec.Decode(&doc); err != nil {
+		a.logFailure("decode audit "+path, err)
+		return nil
+	}
+	if doc == nil {
+		a.logFailure("decode audit "+path, errors.New("expected an object"))
 		return nil
 	}
 	if _, err := dec.Token(); err != io.EOF {
+		a.logFailure("decode audit "+path, errors.New("trailing data after audit object"))
 		return nil // trailing data: not one JSON object
 	}
 	return doc

@@ -88,6 +88,10 @@ func fanoutClient(sock string) *http.Client {
 
 // RunFanoutEvents follows the fanout's feed until ctx ends.
 func (a *Agent) RunFanoutEvents(ctx context.Context) {
+	a.runFanoutEvents(ctx, sleep)
+}
+
+func (a *Agent) runFanoutEvents(ctx context.Context, wait func(context.Context, time.Duration) bool) {
 	hc := fanoutClient(a.FanoutCtl)
 	boot, seq := "", uint64(0)
 	backoff := time.Second
@@ -97,7 +101,7 @@ func (a *Agent) RunFanoutEvents(ctx context.Context) {
 	for ctx.Err() == nil {
 		if a.flows.Load()&FlowStreams == 0 {
 			a.setFanoutLive(false)
-			if !sleep(ctx, FanoutIdle) {
+			if !wait(ctx, FanoutIdle) {
 				return
 			}
 			continue
@@ -108,7 +112,8 @@ func (a *Agent) RunFanoutEvents(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			if !sleep(ctx, backoff) {
+			logRuntimeError(a.Logf, "poll fanout events", err)
+			if !wait(ctx, backoff) {
 				return
 			}
 			backoff = min(backoff*2, time.Minute)
@@ -119,7 +124,7 @@ func (a *Agent) RunFanoutEvents(ctx context.Context) {
 			if err := a.spoolFanout(out); err != nil {
 				a.logf("cluster: fanout events: %v", err)
 				a.setFanoutLive(false)
-				sleep(ctx, backoff)
+				wait(ctx, backoff)
 				continue // not advanced: the same events come again
 			}
 		}
@@ -141,16 +146,21 @@ func (a *Agent) RunFanoutEvents(ctx context.Context) {
 	}
 }
 
-func fanoutPoll(ctx context.Context, hc *http.Client, boot string, seq uint64) (*fanoutReply, error) {
+var fanoutRequest = http.NewRequestWithContext
+
+func fanoutPoll(ctx context.Context, hc *http.Client, boot string, seq uint64) (reply *fanoutReply, result error) {
 	q := url.Values{"boot": {boot}, "since": {strconv.FormatUint(seq, 10)}, "wait": {strconv.Itoa(int(FanoutWait / time.Second))}}
 	ctx, cancel := context.WithTimeout(ctx, FanoutWait+10*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://fanout/events?"+q.Encode(), nil)
+	req, err := fanoutRequest(ctx, http.MethodGet, "http://fanout/events?"+q.Encode(), nil)
+	if err != nil {
+		return nil, runtimeError("build fanout events request", err)
+	}
 	res, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(res.Body, "close HTTP response")) }()
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fanout /events: HTTP %d", res.StatusCode) // an older daemon: 404
 	}
@@ -210,15 +220,18 @@ type fanoutConn struct {
 // fanoutConnections is the set of viewers connected to the fanout now, by
 // uuid. It asks for the detailed shape and reads the bare uuid list an older
 // daemon answers instead.
-func fanoutConnections(sock string) (map[string]fanoutConn, error) {
+func fanoutConnections(sock string) (conns map[string]fanoutConn, result error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://fanout/connections?detail=1", nil)
+	req, err := fanoutRequest(ctx, http.MethodGet, "http://fanout/connections?detail=1", nil)
+	if err != nil {
+		return nil, runtimeError("build fanout connections request", err)
+	}
 	res, err := fanoutClient(sock).Do(req)
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(res.Body, "close HTTP response")) }()
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fanout /connections: HTTP %d", res.StatusCode)
 	}
@@ -321,12 +334,17 @@ func (a *Agent) localExec(next Executor) Executor {
 		}
 		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		req, _ := http.NewRequestWithContext(dctx, http.MethodDelete, "http://fanout/connections/"+uuid, nil)
+		req, err := fanoutRequest(dctx, http.MethodDelete, "http://fanout/connections/"+uuid, nil)
+		if err != nil {
+			return false, []byte(runtimeError("build fanout disconnect request", err).Error())
+		}
 		res, err := fanoutClient(a.FanoutCtl).Do(req)
 		if err != nil {
 			return next(ctx, cmd, w)
 		}
-		res.Body.Close()
+		if err := closeRuntimeResource(res.Body, "close fanout disconnect response"); err != nil {
+			return false, []byte(err.Error())
+		}
 		switch res.StatusCode {
 		case http.StatusNoContent, http.StatusOK:
 			return true, []byte(`{"result":true}`)

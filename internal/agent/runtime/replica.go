@@ -219,8 +219,16 @@ func (c *Client) OpenRecord(sealed []byte, tag string) ([]byte, error) {
 // LoadReplicaState reads the replica's state; a missing file is a new node.
 func LoadReplicaState(dir string) ReplicaState {
 	var st ReplicaState
-	if b, err := os.ReadFile(filepath.Join(dir, "state.json")); err == nil {
-		_ = json.Unmarshal(b, &st)
+	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logRuntimeError(nil, "read replica state", err)
+		}
+		return st
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		logRuntimeError(nil, "decode replica state", err)
+		return ReplicaState{}
 	}
 	return st
 }
@@ -283,7 +291,11 @@ func (a *Agent) syncReplica(ctx context.Context) (applied bool, err error) {
 	for round := 0; round < 100; round++ {
 		since := st.BlocklistSeq
 		now := time.Now().Unix()
-		if n, _ := os.ReadDir(deltas); len(n) >= ReplicaMaxDeltas || now-st.FullAt >= int64(ReplicaFullEvery/time.Second) || (full && round == 0) {
+		n, readErr := os.ReadDir(deltas)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return false, runtimeError("list replica deltas", readErr)
+		}
+		if len(n) >= ReplicaMaxDeltas || now-st.FullAt >= int64(ReplicaFullEvery/time.Second) || (full && round == 0) {
 			since = 0
 		}
 		have := map[string]string{"blocklist": st.BlocklistEtag}
@@ -352,8 +364,7 @@ func (a *Agent) syncReplica(ctx context.Context) (applied bool, err error) {
 				err = a.storeSection(dir, deltas, b.Section.Etag, sealed, b.Seq)
 			}
 			if err != nil {
-				a.saveReplicaState(dir, st)
-				return false, err
+				return false, joinIOErrors(err, runtimeError("save replica state after failed update", a.saveReplicaState(dir, st)))
 			}
 			st.BlocklistSeq, st.BlocklistEtag, st.FullAt = b.Seq, b.Section.Etag, now
 			changed = true
@@ -363,14 +374,17 @@ func (a *Agent) syncReplica(ctx context.Context) (applied bool, err error) {
 			// in it or were undone since (a flush, a reload, a log pruned
 			// while this node was away). Kept, they would block again what
 			// MAIN no longer blocks.
-			if dropDeltas(deltas) {
+			dropped, dropErr := dropDeltas(deltas)
+			if dropErr != nil {
+				return false, dropErr
+			}
+			if dropped {
 				changed = true
 			}
 			st.BlocklistSeq, st.FullAt = b.Seq, now
 		case b.Delta != "":
 			if err := a.storeDelta(deltas, b.Delta, st.BlocklistSeq, b.Seq); err != nil {
-				a.saveReplicaState(dir, st)
-				return false, err
+				return false, joinIOErrors(err, runtimeError("save replica state after failed update", a.saveReplicaState(dir, st)))
 			}
 			st.BlocklistSeq = b.Seq
 			changed = true
@@ -415,13 +429,19 @@ func wholePart(parts map[string]json.RawMessage, name string) (*wholeReply, bool
 // The config sync and the streams sync (RunStreams) run apart, so each
 // writes only its own fields: saveReplicaState keeps the streams fields as
 // stored, saveStreamsState the others.
+var writeReplicaState = writeFileMode
+var marshalReplicaJSON = json.Marshal
+
 func (a *Agent) saveReplicaState(dir string, st ReplicaState) error {
 	a.stateFileMu.Lock()
 	defer a.stateFileMu.Unlock()
 	cur := LoadReplicaState(dir)
 	st.StreamsSince, st.StreamsPass, st.StreamsResyncAt = cur.StreamsSince, cur.StreamsPass, cur.StreamsResyncAt
-	out, _ := json.Marshal(st)
-	return writeFileMode(filepath.Join(dir, "state.json"), out, 0o600)
+	out, err := marshalReplicaJSON(st)
+	if err != nil {
+		return runtimeError("encode replica state", err)
+	}
+	return writeReplicaState(filepath.Join(dir, "state.json"), out, 0o600)
 }
 
 // saveStreamsState writes state.json's streams fields from st.
@@ -430,8 +450,11 @@ func (a *Agent) saveStreamsState(dir string, st ReplicaState) error {
 	defer a.stateFileMu.Unlock()
 	cur := LoadReplicaState(dir)
 	cur.StreamsSince, cur.StreamsPass, cur.StreamsResyncAt = st.StreamsSince, st.StreamsPass, st.StreamsResyncAt
-	out, _ := json.Marshal(cur)
-	return writeFileMode(filepath.Join(dir, "state.json"), out, 0o600)
+	out, err := marshalReplicaJSON(cur)
+	if err != nil {
+		return runtimeError("encode streams state", err)
+	}
+	return writeStreamsStateFile(filepath.Join(dir, "state.json"), out, 0o600)
 }
 
 func (a *Agent) storeSection(dir, deltas, etag, sealedB64 string, seq int64) error {
@@ -451,17 +474,24 @@ func (a *Agent) storeSection(dir, deltas, etag, sealedB64 string, seq int64) err
 		return err
 	}
 	// The section holds everything up to its seq: the deltas before it go.
-	dropDeltas(deltas)
-	return nil
+	_, err = dropDeltas(deltas)
+	return err
 }
 
 // dropDeltas removes every stored blocklist delta; it says whether there were any.
-func dropDeltas(deltas string) bool {
-	old, _ := os.ReadDir(deltas)
-	for _, e := range old {
-		os.Remove(filepath.Join(deltas, e.Name()))
+func dropDeltas(deltas string) (bool, error) {
+	old, err := os.ReadDir(deltas)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, runtimeError("list obsolete replica deltas", err)
 	}
-	return len(old) > 0
+	var result error
+	for _, e := range old {
+		result = errors.Join(result, removeRuntimeFile(filepath.Join(deltas, e.Name())))
+	}
+	return len(old) > 0, result
 }
 
 // storeWhole keeps a section sent whole once it verifies, and writes its data
@@ -729,11 +759,14 @@ func (a *Agent) materialise(dir string, st ReplicaState) error {
 		ips = append(ips, ip)
 	}
 	sort.Strings(ips)
-	ipJSON, _ := json.Marshal(ips)
-	bl.data["ip"] = ipJSON
-	out, err := json.Marshal(map[string]any{"seq": seq, "etag": st.BlocklistEtag, "data": bl.data})
+	ipJSON, err := marshalReplicaJSON(ips)
 	if err != nil {
-		return err
+		return runtimeError("encode replica IP list", err)
+	}
+	bl.data["ip"] = ipJSON
+	out, err := marshalReplicaJSON(map[string]any{"seq": seq, "etag": st.BlocklistEtag, "data": bl.data})
+	if err != nil {
+		return runtimeError("encode materialised blocklist", err)
 	}
 	return writeFileAtomic(filepath.Join(dir, "blocklist.json"), out)
 }
@@ -825,7 +858,10 @@ func (a *Agent) ConfigChanged() {
 
 // ReplicaDeltas lists the stored deltas in seq order (for cluster:apply and tests).
 func ReplicaDeltas(dir string) []string {
-	entries, _ := os.ReadDir(filepath.Join(dir, "blocklist.d"))
+	entries, err := os.ReadDir(filepath.Join(dir, "blocklist.d"))
+	if err != nil && !os.IsNotExist(err) {
+		logRuntimeError(nil, "list replica deltas", err)
+	}
 	var out []string
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".blk") {

@@ -43,10 +43,20 @@ func compareVersions(a, b string) int {
 	for i := 0; i < len(pa) || i < len(pb); i++ {
 		var x, y int
 		if i < len(pa) {
-			x, _ = strconv.Atoi(pa[i])
+			var err error
+			x, err = strconv.Atoi(pa[i])
+			if err != nil {
+				logRuntimeError(nil, "parse release version", err)
+				x = 0
+			}
 		}
 		if i < len(pb) {
-			y, _ = strconv.Atoi(pb[i])
+			var err error
+			y, err = strconv.Atoi(pb[i])
+			if err != nil {
+				logRuntimeError(nil, "parse installed release version", err)
+				y = 0
+			}
 		}
 		if x != y {
 			if x < y {
@@ -95,7 +105,7 @@ type ghRelease struct {
 // is the full .../releases endpoint so tests can point it at a stub.
 // ponytail: the `dev` channel's separate nightly repo (GitHubReleases devRepo)
 // is not merged here — a dev-channel LB is a rare config; revisit if needed.
-func listReleases(ctx context.Context, client *http.Client, apiURL, channel string) ([]string, error) {
+func listReleases(ctx context.Context, client *http.Client, apiURL, channel string) (tags []string, result error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
@@ -106,7 +116,7 @@ func listReleases(ctx context.Context, client *http.Client, apiURL, channel stri
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(resp.Body, "close HTTP response")) }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("clusteragent: releases: HTTP %d", resp.StatusCode)
 	}
@@ -129,8 +139,7 @@ func listReleases(ctx context.Context, client *http.Client, apiURL, channel stri
 	return out, nil
 }
 
-// getBody GETs url (GitHub UA/Accept) and returns its body, capped at 4 MiB for
-// the sums file; the binary stream is read by fetchAsset instead.
+// ghGet opens a GitHub response; its caller bounds and closes the body.
 func ghGet(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -142,30 +151,34 @@ func ghGet(ctx context.Context, client *http.Client, url string) (*http.Response
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return nil, fmt.Errorf("clusteragent: GET %s: HTTP %d", url, resp.StatusCode)
+		return nil, errors.Join(fmt.Errorf("clusteragent: GET: HTTP %d", resp.StatusCode), closeRuntimeResource(resp.Body, "close failed HTTP response"))
 	}
 	return resp, nil
 }
 
-// expectedSHA reads asset's hex SHA-256 from the SHA256SUMS at sumsURL (lines of
-// "<hex>  <name>", sha256sum format), ports ReleaseAsset::expectedSha256 /
-// sumFor. "" + error when the asset has no line.
-func expectedSHA(ctx context.Context, client *http.Client, sumsURL, asset string) (string, error) {
+// expectedSHA reads the asset's checksum from the release's SHA256SUMS.
+func expectedSHA(ctx context.Context, client *http.Client, sumsURL, asset string) (digest string, result error) {
 	resp, err := ghGet(ctx, client, sumsURL)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(resp.Body, "close checksums response")) }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return "", err
+		return "", runtimeError("read release checksums", err)
 	}
 	for _, line := range strings.Split(string(body), "\n") {
 		f := strings.Fields(line)
-		if len(f) == 2 && f[1] == asset {
-			return f[0], nil
+		if len(f) != 2 || strings.TrimPrefix(f[1], "*") != asset {
+			continue
 		}
+		if len(f[0]) != sha256.Size*2 {
+			return "", fmt.Errorf("clusteragent: invalid SHA-256 length for %s", asset)
+		}
+		if _, err := hex.DecodeString(f[0]); err != nil {
+			return "", fmt.Errorf("clusteragent: invalid SHA-256 for %s: %w", asset, err)
+		}
+		return strings.ToLower(f[0]), nil
 	}
 	return "", fmt.Errorf("clusteragent: %s has no SHA256SUMS line", asset)
 }
@@ -174,12 +187,12 @@ func expectedSHA(ctx context.Context, client *http.Client, sumsURL, asset string
 // writes dest only when the digest equals sha256Hex, else leaves nothing. The
 // download goes to dest+".part" and is renamed in on success (no half file at
 // dest). dest is a staged name (e.g. .xc_agent.new) the caller then installs.
-func fetchAsset(ctx context.Context, client *http.Client, baseURL, asset, sha256Hex, dest string) error {
+func fetchAsset(ctx context.Context, client *http.Client, baseURL, asset, sha256Hex, dest string) (result error) {
 	resp, err := ghGet(ctx, client, strings.TrimRight(baseURL, "/")+"/"+asset)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(resp.Body, "close HTTP response")) }()
 	if resp.ContentLength > maxSelfHealAssetBytes {
 		return fmt.Errorf("clusteragent: %s exceeds %d bytes", asset, maxSelfHealAssetBytes)
 	}
@@ -191,31 +204,25 @@ func fetchAsset(ctx context.Context, client *http.Client, baseURL, asset, sha256
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxSelfHealAssetBytes+1))
 	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
+	err = errors.Join(runtimeError("write staged binary", err), runtimeError("close staged binary", closeErr))
 	if err != nil {
-		os.Remove(part)
-		return err
+		return errors.Join(err, removeRuntimeFile(part))
 	}
 	if n > maxSelfHealAssetBytes {
-		os.Remove(part)
-		return fmt.Errorf("clusteragent: %s exceeds %d bytes", asset, maxSelfHealAssetBytes)
+		return errors.Join(fmt.Errorf("clusteragent: %s exceeds %d bytes", asset, maxSelfHealAssetBytes), removeRuntimeFile(part))
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != sha256Hex {
-		os.Remove(part)
-		return fmt.Errorf("clusteragent: %s SHA-256 %s, want %s", asset, got, sha256Hex)
+		return errors.Join(fmt.Errorf("clusteragent: %s SHA-256 %s, want %s", asset, got, sha256Hex), removeRuntimeFile(part))
 	}
 	if err := os.Rename(part, dest); err != nil {
-		os.Remove(part)
-		return err
+		return errors.Join(err, removeRuntimeFile(part))
 	}
 	return nil
 }
 
 // linkOrCopy makes dst a copy of src — a hard link when it can, else a byte
 // copy (ArtefactStage's `@link || @copy`).
-func linkOrCopy(src, dst string) error {
+func linkOrCopy(src, dst string) (result error) {
 	if os.Link(src, dst) == nil {
 		return nil
 	}
@@ -223,15 +230,13 @@ func linkOrCopy(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(in, "close binary source "+src)) }()
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {
 		return err
 	}
 	_, err = io.Copy(out, in)
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(runtimeError("copy binary", err), runtimeError("close binary destination", out.Close()))
 	return err
 }
 
@@ -239,6 +244,8 @@ func linkOrCopy(src, dst string) error {
 // supervisor (run.sh) to respawn it: atomic rename onto <dir>/xc_fanout, then
 // pkill the running daemon. No trial — the fanout is not self; run.sh respawns
 // it. pkill is best effort (none running at first install).
+var stopInstalledFanout = func() error { return exec.Command("pkill", "-u", "xc_vm", "-x", "xc_fanout").Run() }
+
 func installFanout(dir, newPath string) error {
 	target := strings.TrimRight(dir, "/") + "/xc_fanout"
 	if err := os.Chmod(newPath, 0o755); err != nil {
@@ -247,8 +254,12 @@ func installFanout(dir, newPath string) error {
 	if err := os.Rename(newPath, target); err != nil {
 		return err
 	}
-	_ = exec.Command("pkill", "-u", "xc_vm", "-x", "xc_fanout").Run()
-	return nil
+	err := stopInstalledFanout()
+	var exited *exec.ExitError
+	if errors.As(err, &exited) && exited.ExitCode() == 1 {
+		return nil
+	}
+	return runtimeError("restart installed fanout", err)
 }
 
 // installAgentBinary places the agent's own verified new binary (newPath) onto
@@ -266,14 +277,26 @@ func installAgentBinary(target, newPath string, reach bool) error {
 	}
 	_, trialErr := os.Stat(target + ".trial")
 	_, prevErr := os.Stat(target + ".prev")
+	if trialErr != nil && !os.IsNotExist(trialErr) {
+		return runtimeError("stat agent trial marker", trialErr)
+	}
+	if prevErr != nil && !os.IsNotExist(prevErr) {
+		return runtimeError("stat previous agent binary", prevErr)
+	}
 	onTrial := trialErr == nil && prevErr == nil
 	if !onTrial {
 		if _, err := os.Stat(target); err == nil {
-			os.Remove(target + ".prev")
+			if err := removeRuntimeFile(target + ".prev"); err != nil {
+				return err
+			}
 			if err := linkOrCopy(target, target+".prev"); err != nil {
 				return err
 			}
-			os.Chmod(target+".prev", 0o755)
+			if err := chmodRuntimePath(target+".prev", 0o755); err != nil {
+				return runtimeError("chmod previous agent binary", err)
+			}
+		} else if !os.IsNotExist(err) {
+			return runtimeError("stat installed agent binary", err)
 		}
 	}
 	if err := os.Rename(newPath, target); err != nil {

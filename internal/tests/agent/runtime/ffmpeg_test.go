@@ -36,8 +36,8 @@ func TestFfmpegDistroMapsOsRelease(t *testing.T) {
 	}
 }
 
-// ffmpegAssetMD5 parses the release's hashes.md5 (md5sum format "<hex>  <name>",
-// like expectedSHA for SHA256SUMS); fetchFfmpegArchive streams the asset through
+// ffmpegAssetMD5 parses the release's hashes.md5 (md5sum format "<hex>  <name>");
+// fetchFfmpegArchive streams the asset through
 // crypto/md5 and writes dest only on a match, leaving nothing on a mismatch
 // (FfmpegBuildsCommand::install's corruption check).
 func TestFfmpegAssetMD5AndFetch(t *testing.T) {

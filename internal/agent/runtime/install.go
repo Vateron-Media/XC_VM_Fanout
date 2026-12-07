@@ -3,7 +3,6 @@ package clusteragent
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
@@ -26,6 +25,9 @@ import (
 //     was given over SSH, before MAIN mints any token;
 //  3. install — MAIN's reply (epoch 1, sealed to the per-epoch key) is
 //     opened and checked before it is saved; then the agent can run.
+
+var newEphemeralKey = cc.NewX25519
+var x25519Public = cc.X25519Public
 
 // uuidRe is a node uuid alone (a node id with no `sid:` form).
 var uuidRe = regexp.MustCompile(`^` + cc.NodeUUIDPattern + `$`)
@@ -62,13 +64,13 @@ func Keygen(path, uuid string) (*KeygenResult, error) {
 		st = NewState(path)
 		st.NodeUUID = uuid
 		st.NodeSignSeed = make([]byte, ed25519.SeedSize)
-		if _, err := rand.Read(st.NodeSignSeed); err != nil {
+		if _, err := randomBytes(st.NodeSignSeed); err != nil {
 			return nil, err
 		}
-		if st.NodeBoxSk, _, err = cc.NewX25519(); err != nil {
+		if st.NodeBoxSk, _, err = newEphemeralKey(); err != nil {
 			return nil, err
 		}
-		if st.PendingEphSk, _, err = cc.NewX25519(); err != nil {
+		if st.PendingEphSk, _, err = newEphemeralKey(); err != nil {
 			return nil, err
 		}
 		if st.InstanceID, err = randomID(); err != nil {
@@ -79,11 +81,11 @@ func Keygen(path, uuid string) (*KeygenResult, error) {
 		}
 	}
 	signPub := st.SignKey().Public().(ed25519.PublicKey)
-	boxPub, err := cc.X25519Public(st.NodeBoxSk)
+	boxPub, err := x25519Public(st.NodeBoxSk)
 	if err != nil {
 		return nil, err
 	}
-	ephPub, err := cc.X25519Public(st.PendingEphSk)
+	ephPub, err := x25519Public(st.PendingEphSk)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +97,7 @@ func Keygen(path, uuid string) (*KeygenResult, error) {
 
 func randomID() (string, error) {
 	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
+	if _, err := randomBytes(b); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil

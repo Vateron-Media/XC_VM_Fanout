@@ -25,6 +25,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,10 +74,14 @@ func main() {
 			agentcmd.Main(version)
 			return
 		case "version", "-version", "--version":
-			fmt.Println(version)
+			if _, err := fmt.Fprintln(os.Stdout, version); err != nil {
+				log.Fatalf("xc_node: write version: %v", err)
+			}
 			return
 		}
 	}
-	fmt.Fprintln(os.Stderr, "xc_node: usage: xc_node <fanout|agent> …  (or invoke under a name containing xc_fanout / xc_agent)")
+	if _, err := fmt.Fprintln(os.Stderr, "xc_node: usage: xc_node <fanout|agent> …  (or invoke under a name containing xc_fanout / xc_agent)"); err != nil {
+		log.Printf("xc_node: write usage: %v", err)
+	}
 	os.Exit(2)
 }

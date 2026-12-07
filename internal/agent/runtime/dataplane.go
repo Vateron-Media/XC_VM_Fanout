@@ -132,9 +132,22 @@ func decodeBody(w http.ResponseWriter, r *http.Request, into any) bool {
 	return true
 }
 
+var makeFileDigestDoc = cc.FileDigestDoc
+
 func replyJSON(w http.ResponseWriter, doc map[string]any) {
+	b, err := apiMarshal(doc)
+	if err != nil {
+		logRuntimeError(nil, "encode JSON response", err)
+		http.Error(w, "JSON response unavailable", http.StatusInternalServerError)
+		return
+	}
+	b = append(b, '\n')
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(doc)
+	n, err := w.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	logRuntimeError(nil, "write JSON response", err)
 }
 
 func (a *Agent) serveNonce(w http.ResponseWriter, r *http.Request) {
@@ -193,9 +206,10 @@ func (a *Agent) serveFileDigest(w http.ResponseWriter, r *http.Request) {
 	// node's own clock is the one nothing vouches for), as this agent last
 	// measured it; the caller's clock is not asked.
 	iat := a.Client.MainNowMs() / 1000
-	doc, err := cc.FileDigestDoc(body.Tid, body.OwnerSid, body.Size, sum, iat, body.Offset, body.Total, body.Nonce)
+	doc, err := makeFileDigestDoc(body.Tid, body.OwnerSid, body.Size, sum, iat, body.Offset, body.Total, body.Nonce)
 	if err != nil {
-		http.Error(w, "doc", http.StatusBadRequest)
+		logRuntimeError(a.Logf, "encode file digest", err)
+		http.Error(w, "file digest unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	sig := cc.SignNode(a.Client.State.SignKey(), "digest", doc)

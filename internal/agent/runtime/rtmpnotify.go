@@ -77,7 +77,11 @@ func (a *Agent) rtmpPlay(w http.ResponseWriter, r *http.Request, n *rtmpNotify) 
 		a.rtmpFloodDeny(w, "cred array", n.Addr)
 		return
 	}
-	streamID, _ := strconv.ParseInt(n.Name, 10, 64)
+	streamID, err := strconv.ParseInt(n.Name, 10, 64)
+	if err != nil {
+		a.rtmpDeny(w, "invalid stream ID")
+		return
+	}
 	uuid := rtmpUUID(a.Client.State.ServerID, n.ClientID)
 	reply := a.rtmpAsk(r.Context(), streamID, n.Addr, rtmpRestreamDetect(r), uuid, creds)
 	if !reply.OK {
@@ -151,12 +155,16 @@ func (a *Agent) secret(key string) string {
 	}
 	b, err := os.ReadFile(filepath.Join(a.ReplicaDir, "secrets.json"))
 	if err != nil {
+		if !os.IsNotExist(err) {
+			a.logFailure("read secrets replica", err)
+		}
 		return ""
 	}
 	var doc struct {
 		Data map[string]any `json:"data"`
 	}
-	if json.Unmarshal(b, &doc) != nil {
+	if err := json.Unmarshal(b, &doc); err != nil {
+		a.logFailure("decode secrets replica", err)
 		return ""
 	}
 	s, _ := doc.Data[key].(string)

@@ -200,7 +200,11 @@ func setSysctl(ctx context.Context, run nodeRootRunner, args map[string]any) err
 	if body == "" {
 		return nil
 	}
-	if cur, _ := os.ReadFile(sysctlPath); string(cur) == body {
+	cur, readErr := os.ReadFile(sysctlPath)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return runtimeError("read sysctl configuration", readErr)
+	}
+	if string(cur) == body {
 		return nil
 	}
 	if privEscalate { // the helper validates the staged body and applies it
@@ -209,7 +213,7 @@ func setSysctl(ctx context.Context, run nodeRootRunner, args map[string]any) err
 		}
 		return helperVerb(ctx, "sysctl")
 	}
-	_ = run(ctx, "modprobe", "ip_conntrack")
+	logRuntimeError(nil, "load ip_conntrack module", run(ctx, "modprobe", "ip_conntrack"))
 	if err := os.WriteFile(sysctlPath, []byte(body), 0o644); err != nil {
 		return err
 	}
@@ -238,10 +242,16 @@ func setGovernor(ctx context.Context, run nodeRootRunner, args map[string]any) e
 		return nil
 	}
 	avail, err := nodeRootOutput(ctx, "cpufreq-info", "-g")
-	if err != nil || !fieldIn(string(avail), gov) {
+	if err != nil {
+		logRuntimeError(nil, "read supported CPU governors", err)
 		return nil
 	}
-	if cur, _ := nodeRootOutput(ctx, "cpufreq-info", "-p"); curGovernor(string(cur)) == gov {
+	if !fieldIn(string(avail), gov) {
+		return nil
+	}
+	cur, curErr := nodeRootOutput(ctx, "cpufreq-info", "-p")
+	logRuntimeError(nil, "read CPU governor", curErr)
+	if curErr == nil && curGovernor(string(cur)) == gov {
 		return nil
 	}
 	if privEscalate { // the helper sets every core
@@ -307,7 +317,7 @@ func setPort(ctx context.Context, run nodeRootRunner, home string, args map[stri
 		if len(ports) == 0 {
 			return nil
 		}
-		if err := writeFileMode(filepath.Join(home, "bin/nginx_rtmp/conf/port.conf"), []byte(fmt.Sprintf("listen %d;", ports[0])), 0o644); err != nil {
+		if err := writeFileMode(filepath.Join(home, "bin/nginx_rtmp/conf/port.conf"), fmt.Appendf(nil, "listen %d;", ports[0]), 0o644); err != nil {
 			return err
 		}
 		if reload {
@@ -352,7 +362,10 @@ func argInt(v any) int {
 	case int:
 		return n
 	case string:
-		i, _ := strconv.Atoi(strings.TrimSpace(n))
+		i, err := strconv.Atoi(strings.TrimSpace(n))
+		if err != nil {
+			return 0
+		}
 		return i
 	}
 	return 0
@@ -370,7 +383,9 @@ func (a *Agent) execNodeRootCmd(ctx context.Context, cmd *Command) (bool, []byte
 	if cmd.Action == "flush" {
 		// Empty the viewer-ban ipsets; the next chore tick re-fills from the
 		// replica (bansync.go). Needs the agent's ReplicaDir, so handled here.
-		a.flushBans(ctx)
+		if err := a.flushBans(ctx); err != nil {
+			return false, []byte(err.Error())
+		}
 		return true, []byte(`{"result":true}`)
 	}
 	run, delay, home := nodeRootRun, nodeRootStopDelay, a.NodeHome // captured here (no global read in the goroutine)

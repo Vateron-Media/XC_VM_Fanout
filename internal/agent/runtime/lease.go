@@ -56,6 +56,8 @@ type leaseAnchor struct {
 	Gen     int64
 }
 
+var marshalLeaseState = json.Marshal
+
 // acceptLease verifies a lease that arrived beside a token and records it on
 // st. The caller holds st's lock (or owns st outright) and saves afterwards.
 //
@@ -76,6 +78,7 @@ type leaseAnchor struct {
 // raw is a json.RawMessage on purpose: the lease rides in the same reply as the
 // token, and a lease whose base64 is broken must cost the node its lease, not
 // its session. Nothing here fails the surrounding decode.
+
 func acceptLease(st *State, raw json.RawMessage, at leaseAnchor) bool {
 	refuse := func(why string) bool {
 		st.LeaseRefused = why
@@ -203,7 +206,7 @@ func (s *State) leaseState() LeaseState {
 // rewritten every heartbeat interval from what the agent holds, and a crash
 // that loses it leaves no file, or the one before, both of which serve.
 func writeLeaseState(path string, doc LeaseState) error {
-	b, err := json.Marshal(doc)
+	b, err := marshalLeaseState(doc)
 	if err != nil {
 		return err
 	}

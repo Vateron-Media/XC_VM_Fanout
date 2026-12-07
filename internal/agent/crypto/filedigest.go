@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 )
 
@@ -32,6 +33,7 @@ const FileDigestMaxHeader = 2048
 const FileChunk = 4 << 20
 
 var errInvalid = errors.New("clustercrypto: invalid file digest fields")
+var encodeFileDigest = (*json.Encoder).Encode
 
 var (
 	sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -88,8 +90,8 @@ func FileDigestDoc(tid string, ownerSid, size int64, sha256Hex string, iat int64
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
+	if err := encodeFileDigest(enc, v); err != nil {
+		return nil, fmt.Errorf("clustercrypto: encode file digest: %w", err)
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }

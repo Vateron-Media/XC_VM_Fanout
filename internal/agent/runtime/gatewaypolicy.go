@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 )
 
+var marshalGatewayPolicy = json.Marshal
+
 // writeGatewayPolicy writes tmp/gateway/policy.json from the MAIN-sealed `policy`
 // replica section (stored by storeWhole as {data, etag}). MAIN builds the policy
 // per node — its viewer keys, mode, redirects, every scalar — and ships it only
@@ -16,6 +18,7 @@ import (
 // once the lease's drain is over — stop serving — else 0). Everything else is
 // MAIN's verbatim. Returns an error (no file written) when no section is stored
 // yet; a no-op when no gateway-policy path is configured (not a serve-only node).
+
 func (a *Agent) writeGatewayPolicy(now int64) error {
 	if a.GatewayPolicyFile == "" {
 		return nil
@@ -41,7 +44,7 @@ func (a *Agent) writeGatewayPolicy(now int64) error {
 		su = now
 	}
 	wrap.Data["serve_until"] = su
-	out, err := json.Marshal(wrap.Data)
+	out, err := marshalGatewayPolicy(wrap.Data)
 	if err != nil {
 		return err
 	}

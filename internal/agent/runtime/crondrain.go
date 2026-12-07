@@ -17,7 +17,7 @@ import (
 // on a node that inserts locally (MAIN, LOGS off) the agent owns nothing.
 const FlowLogs = 4
 
-const (
+var (
 	// choreTouchInterval keeps the node_crons marker fresh well under the PHP
 	// side's NODE_CRONS_FRESH_SEC (30s), so a live agent is never judged stale.
 	choreTouchInterval = 5 * time.Second
@@ -88,13 +88,19 @@ func (a *Agent) ownedCrons() []string {
 // {"crons":[...]}); its mtime is the liveness signal. When the agent owns none
 // (LOGS off), it writes nothing so the marker goes stale and the node keeps its
 // PHP crons — never a gap with no owner.
+var marshalNodeCrons = json.Marshal
+
 func (a *Agent) touchNodeCrons() {
 	owned := a.ownedCrons()
 	if a.NodeCronsFile == "" || len(owned) == 0 {
 		return
 	}
-	b, _ := json.Marshal(map[string]any{"crons": owned})
-	_ = writeFile(a.NodeCronsFile, b, fileWrite{perm: 0o640, noSync: true})
+	b, err := marshalNodeCrons(map[string]any{"crons": owned})
+	if err != nil {
+		logRuntimeError(a.Logf, "encode node cron marker", err)
+		return
+	}
+	logRuntimeError(a.Logf, "write node cron marker", writeFile(a.NodeCronsFile, b, fileWrite{perm: 0o640, noSync: true}))
 }
 
 // crondrain ports the node-local log-drain crons into the agent: read a
@@ -224,8 +230,9 @@ func (a *Agent) drainStreamLogs() error {
 		})
 	}
 	if len(rows) > 0 {
-		if err := spoolP1(a.SpoolDir, logEvents("stream", streamLogCols, rows)); err != nil && a.Logf != nil {
-			a.Logf("cluster: streams_logs spool: %v", err)
+		if err := spoolP1(a.SpoolDir, logEvents("stream", streamLogCols, rows)); err != nil {
+			logRuntimeError(a.Logf, "spool stream logs", err)
+			return runtimeError("spool stream logs", err)
 		}
 	}
 	return os.Remove(logFile) // unconditional, as StreamsLogsCronJob
@@ -239,6 +246,8 @@ var clientLogCols = []string{"stream_id", "user_id", "client_status", "query_str
 
 // drainLinesLogs ports cron:lines_logs: client_request.log, rename-claimed to
 // .import (a pre-existing claim first, at-least-once), → log.client.
+var claimLogFile = os.Rename
+
 func (a *Agent) drainLinesLogs() error {
 	rel, ok := acquireCronLock(cronLockPath(a.cronsDir(), `XcVm\Cli\CronJobs\LinesLogsCronJob`))
 	if !ok {
@@ -247,15 +256,20 @@ func (a *Agent) drainLinesLogs() error {
 	defer rel()
 	logFile := filepath.Join(a.logsTmpDir(), "client_request.log")
 	claimed := logFile + ".import"
-	if _, err := os.Stat(claimed); err == nil {
+	if _, err := os.Stat(claimed); err != nil && !os.IsNotExist(err) {
+		return runtimeError("stat claimed log "+claimed, err)
+	} else if err == nil {
 		if err := a.drainClientFile(claimed); err != nil {
 			return err
 		}
 	}
-	if _, err := os.Stat(logFile); err == nil {
-		if os.Rename(logFile, claimed) == nil {
-			return a.drainClientFile(claimed)
+	if _, err := os.Stat(logFile); err != nil && !os.IsNotExist(err) {
+		return runtimeError("stat client log", err)
+	} else if err == nil {
+		if err := claimLogFile(logFile, claimed); err != nil {
+			return runtimeError("claim client log", err)
 		}
+		return a.drainClientFile(claimed)
 	}
 	return nil
 }
@@ -275,8 +289,9 @@ func (a *Agent) drainClientFile(path string) error {
 		rows = append(rows, row)
 	}
 	if len(rows) > 0 {
-		if err := spoolP1(a.SpoolDir, logEvents("client", clientLogCols, rows)); err != nil && a.Logf != nil {
-			a.Logf("cluster: lines_logs spool: %v", err)
+		if err := spoolP1(a.SpoolDir, logEvents("client", clientLogCols, rows)); err != nil {
+			logRuntimeError(a.Logf, "spool client logs", err)
+			return runtimeError("spool client logs", err)
 		}
 	}
 	return os.Remove(path)
@@ -301,15 +316,20 @@ func (a *Agent) drainActivity() error {
 	defer rel()
 	logFile := filepath.Join(a.logsTmpDir(), "activity")
 	claimed := logFile + ".import"
-	if _, err := os.Stat(claimed); err == nil {
+	if _, err := os.Stat(claimed); err != nil && !os.IsNotExist(err) {
+		return runtimeError("stat claimed log "+claimed, err)
+	} else if err == nil {
 		if !a.drainActivityFile(claimed) {
 			return nil // refused claim stays; don't re-claim over it
 		}
 	}
-	if _, err := os.Stat(logFile); err == nil {
-		if os.Rename(logFile, claimed) == nil {
-			a.drainActivityFile(claimed)
+	if _, err := os.Stat(logFile); err != nil && !os.IsNotExist(err) {
+		return runtimeError("stat activity log", err)
+	} else if err == nil {
+		if err := claimLogFile(logFile, claimed); err != nil {
+			return runtimeError("claim activity log", err)
 		}
+		a.drainActivityFile(claimed)
 	}
 	return nil
 }
@@ -321,6 +341,7 @@ func (a *Agent) drainActivity() error {
 func (a *Agent) drainActivityFile(path string) bool {
 	raw, err := os.ReadFile(path)
 	if err != nil {
+		logRuntimeError(a.Logf, "read claimed activity log", err)
 		return false
 	}
 	lines := nonEmptyLines(string(raw))
@@ -333,8 +354,10 @@ func (a *Agent) drainActivityFile(path string) bool {
 			rest += "\n"
 		}
 		tmp := path + ".rest"
-		if os.WriteFile(tmp, []byte(rest), 0o640) == nil {
-			_ = os.Rename(tmp, path)
+		if err := os.WriteFile(tmp, []byte(rest), 0o640); err != nil {
+			logRuntimeError(a.Logf, "write refused activity suffix", err)
+		} else {
+			logRuntimeError(a.Logf, "restore refused activity suffix", os.Rename(tmp, path))
 		}
 		return false
 	}
@@ -359,7 +382,10 @@ func (a *Agent) drainActivityFile(path string) bool {
 	if len(batch) > 0 && activitySpool(a, batch) != nil {
 		return keep(lastOK + 1)
 	}
-	_ = os.Remove(path)
+	if err := removeRuntimeFile(path); err != nil {
+		logRuntimeError(a.Logf, "remove imported activity log", err)
+		return false
+	}
 	return true
 }
 
@@ -432,8 +458,12 @@ func (a *Agent) drainErrors() error {
 	save := !phpEmpty(a.replicaSettings()["stream_logs_save"])
 
 	var serows []map[string]any
+	var streamFiles []string
 	if dir := a.node.streams; dir != "" {
-		ents, _ := os.ReadDir(dir)
+		ents, readErr := os.ReadDir(dir)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return runtimeError("list stream error logs", readErr)
+		}
 		for _, e := range ents {
 			if e.IsDir() || filepath.Ext(e.Name()) != ".errors" {
 				continue
@@ -443,7 +473,14 @@ func (a *Agent) drainErrors() error {
 				continue
 			}
 			full := filepath.Join(dir, e.Name())
-			b, _ := os.ReadFile(full)
+			b, readErr := os.ReadFile(full)
+			if readErr != nil {
+				if os.IsNotExist(readErr) {
+					continue
+				}
+				return runtimeError("read stream error log "+full, readErr)
+			}
+			streamFiles = append(streamFiles, full)
 			for _, ln := range splitErrLines(string(b)) {
 				ln = strings.TrimSpace(ln)
 				if ln == "" || errIgnored(ln) {
@@ -453,20 +490,25 @@ func (a *Agent) drainErrors() error {
 					serows = append(serows, map[string]any{"stream_id": int64(sid), "server_id": a.Client.State.ServerID, "date": time.Now().Unix(), "error": ln})
 				}
 			}
-			_ = os.Remove(full) // unconditional, as ErrorsCronJob
 		}
 	}
 	if save && len(serows) > 0 {
-		if err := spoolP1(a.SpoolDir, logEvents("stream_error", streamErrorCols, serows)); err != nil && a.Logf != nil {
-			a.Logf("cluster: stream_error spool: %v", err)
+		if err := spoolP1(a.SpoolDir, logEvents("stream_error", streamErrorCols, serows)); err != nil {
+			return runtimeError("spool stream errors", err)
 		}
 	}
 
+	for _, full := range streamFiles {
+		if err := removeRuntimeFile(full); err != nil {
+			return err
+		}
+	}
 	logFile := filepath.Join(a.logsTmpDir(), "error_log.log")
 	if rows := a.parsePanelLog(logFile); len(rows) > 0 {
-		if errPanelSpool(a, rows) == nil {
-			_ = os.Remove(logFile)
+		if err := errPanelSpool(a, rows); err != nil {
+			return runtimeError("spool panel errors", err)
 		}
+		return removeRuntimeFile(logFile)
 	}
 	return nil
 }
@@ -540,7 +582,10 @@ func leadingInt(s string) int {
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 		i++
 	}
-	n, _ := strconv.Atoi(s[:i])
+	n, err := strconv.Atoi(s[:i])
+	if err != nil {
+		return 0
+	}
 	return n
 }
 
@@ -596,7 +641,10 @@ func logInt(v any) int64 {
 	case int:
 		return int64(x)
 	case string:
-		n, _ := strconv.ParseInt(x, 10, 64)
+		n, err := strconv.ParseInt(x, 10, 64)
+		if err != nil {
+			return 0
+		}
 		return n
 	}
 	return 0

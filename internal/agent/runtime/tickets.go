@@ -2,6 +2,7 @@ package clusteragent
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -91,8 +92,11 @@ type ticketsReply struct {
 	Withheld bool                       `json:"withheld"`
 }
 
+var marshalTicketFile = json.Marshal
+
 // tickets is the node's ticket store, loaded from replica/tickets.json on
 // first use; nil without a replica.
+
 func (a *Agent) tickets() *ticketStore {
 	if a.ReplicaDir == "" {
 		return nil
@@ -114,9 +118,18 @@ func (s *ticketStore) load() {
 	if fi, err := os.Stat(s.path); err == nil {
 		s.modAt, s.size = fi.ModTime(), fi.Size()
 		if b, err := os.ReadFile(s.path); err == nil {
-			json.Unmarshal(b, &s.f)
+			if err := json.Unmarshal(b, &s.f); err != nil {
+				logRuntimeError(nil, "decode ticket store "+s.path, err)
+				s.f = ticketFile{}
+			}
+		} else {
+			logRuntimeError(nil, "read ticket store "+s.path, err)
+			s.modAt, s.size = time.Time{}, -1
 		}
 	} else {
+		if !os.IsNotExist(err) {
+			logRuntimeError(nil, "stat ticket store "+s.path, err)
+		}
 		s.modAt, s.size = time.Time{}, -1
 	}
 	if s.f.Streams == nil {
@@ -150,7 +163,11 @@ func (s *ticketStore) index() {
 	s.files = map[string]int64{}
 	best := map[string]int64{} // ref -> exp of the indexed ticket
 	for id, t := range s.f.Streams {
-		n, _ := strconv.ParseInt(id, 10, 64)
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			logRuntimeError(nil, "read ticket stream ID", errors.New("invalid stream ID"))
+			continue
+		}
 		for ref, wire := range t.Files {
 			exp := ticketExp(wire)
 			held, ok := s.files[ref]
@@ -180,7 +197,7 @@ func ticketExp(wire string) int64 {
 
 // save writes tickets.json (mu held).
 func (s *ticketStore) save() error {
-	b, err := json.Marshal(s.f)
+	b, err := marshalTicketFile(s.f)
 	if err != nil {
 		return err
 	}
@@ -298,7 +315,11 @@ func (s *ticketStore) held() []int64 {
 	defer s.mu.RUnlock()
 	var ids []int64
 	for id := range s.f.Streams {
-		n, _ := strconv.ParseInt(id, 10, 64)
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			logRuntimeError(nil, "read ticket stream ID", errors.New("invalid stream ID"))
+			continue
+		}
 		ids = append(ids, n)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
@@ -317,8 +338,12 @@ func (a *Agent) ticketsAsk() *ticketsAsk {
 	defer s.mu.Unlock()
 	if a.flows.Load()&FlowDataplane == 0 {
 		if s.f.Epoch != 0 || s.f.Pending != nil {
+			previousEpoch, previousPending := s.f.Epoch, s.f.Pending
 			s.f.Epoch, s.f.Pending = 0, nil
-			s.save()
+			if err := s.save(); err != nil {
+				s.f.Epoch, s.f.Pending = previousEpoch, previousPending
+				a.logFailure("reset ticket epoch", err)
+			}
 		}
 		return nil
 	}

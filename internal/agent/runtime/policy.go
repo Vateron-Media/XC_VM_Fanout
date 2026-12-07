@@ -154,7 +154,11 @@ func (a *Agent) httpsTrouble(err error) {
 // RunPolicyRecovery fetches the signed challenge over plain HTTP every
 // PolicyPoll while HTTPS fails, until ctx ends.
 func (a *Agent) RunPolicyRecovery(ctx context.Context) {
-	for sleep(ctx, PolicyPoll) {
+	a.runPolicyRecovery(ctx, sleep)
+}
+
+func (a *Agent) runPolicyRecovery(ctx context.Context, wait func(context.Context, time.Duration) bool) {
+	for wait(ctx, PolicyPoll) {
 		if !a.httpsFailing.Load() {
 			continue
 		}

@@ -193,9 +193,13 @@ func (a *Agent) setP2(on bool) {
 // longer of the busy wait and the doubled interval, and each batch MAIN
 // serves halves it back toward TouchLoop.
 func (a *Agent) RunTouches(ctx context.Context) {
+	a.runTouches(ctx, sleep)
+}
+
+func (a *Agent) runTouches(ctx context.Context, wait func(context.Context, time.Duration) bool) {
 	iv := newLaneInterval(TouchLoop)
 	backoff := TouchLoop
-	for sleep(ctx, backoff) {
+	for wait(ctx, backoff) {
 		backoff = iv.cur
 		if a.Registry == nil || !a.p2Touch.Load() {
 			continue
@@ -229,6 +233,8 @@ func (a *Agent) RunTouches(ctx context.Context) {
 
 // sendTouchBatch sends one batch of the touches due, at most MaxBatchEvents
 // events and MaxBatchBytes, and reports whether MAIN served one.
+var marshalTouchEvent = json.Marshal
+
 func (a *Agent) sendTouchBatch(ctx context.Context) (bool, error) {
 	due := a.Registry.dueTouches(MaxBatchEvents)
 	if len(due) == 0 {
@@ -239,7 +245,10 @@ func (a *Agent) sendTouchBatch(ctx context.Context) (bool, error) {
 	size := 0
 	for _, t := range due {
 		ev := map[string]any{"type": P2Touch, "t": touchNowMs(), "d": map[string]any{"uuid": t.uuid, "hls_last_read": t.value}}
-		b, _ := json.Marshal(ev)
+		b, err := marshalTouchEvent(ev)
+		if err != nil {
+			return false, runtimeError("encode connection touch", err)
+		}
 		if len(events) > 0 && size+len(b)+1 > MaxBatchBytes {
 			break
 		}

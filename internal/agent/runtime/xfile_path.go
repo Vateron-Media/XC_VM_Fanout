@@ -149,12 +149,14 @@ func (a *Agent) resolveFilePath(file, ref string) (string, bool) {
 // file size (for Content-Range on a 416). offset>size returns errOffsetPastEnd;
 // offset==size returns an empty chunk and no error. The fd is stat'd directly —
 // no re-resolve — so the check and the read see the same file.
+var openXfile = os.OpenFile
+
 func openChunk(path string, offset, n int64) (chunk []byte, total int64, err error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := openXfile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer f.Close()
+	defer func() { err = joinIOErrors(err, closeRuntimeResource(f, "close xfile "+path)) }()
 	fi, err := f.Stat()
 	if err != nil {
 		return nil, 0, err

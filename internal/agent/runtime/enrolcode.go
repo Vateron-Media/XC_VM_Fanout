@@ -107,8 +107,14 @@ func (cl *codeClient) pin(ctx context.Context) (boxPub []byte, err error) {
 	if json.Unmarshal(body, &doc) != nil {
 		return nil, fmt.Errorf("%w: health from %s", ErrTransport, cl.base)
 	}
-	pub, _ := base64.StdEncoding.DecodeString(doc.PanelSignPub)
-	box, _ := base64.StdEncoding.DecodeString(doc.PanelBoxPub)
+	pub, err := base64.StdEncoding.DecodeString(doc.PanelSignPub)
+	if err != nil {
+		return nil, errors.Join(ErrTransport, runtimeError("decode health panel signing key", err))
+	}
+	box, err := base64.StdEncoding.DecodeString(doc.PanelBoxPub)
+	if err != nil {
+		return nil, errors.Join(ErrTransport, runtimeError("decode health panel box key", err))
+	}
 	if len(pub) != ed25519.PublicKeySize || !hmac.Equal(cc.SHA256(pub)[:16], cl.code.PanelFP) {
 		return nil, errors.New("clusteragent: MAIN's panel key does not match the code (wrong code, or not the MAIN that issued it)")
 	}
@@ -178,7 +184,7 @@ func EnrolByCode(ctx context.Context, path, codeText, agent string, replace bool
 	if err != nil {
 		return err
 	}
-	if st, err := loadRaw(path); err == nil && len(st.Epochs) > 0 && !replace {
+	if st, err := enrolLoadRaw(path); err == nil && len(st.Epochs) > 0 && !replace {
 		return ErrAlreadyEnrolled
 	}
 	req, res := code.Keys()
@@ -191,7 +197,7 @@ func EnrolByCode(ctx context.Context, path, codeText, agent string, replace bool
 	// The node's identity: a retry of an unfinished enrolment keeps its keys
 	// (MAIN accepts the same request again); anything else starts afresh.
 	uuid := ""
-	if st, err := loadRaw(path); err == nil && len(st.Epochs) == 0 && uuidRe.MatchString(st.NodeUUID) {
+	if st, err := enrolLoadRaw(path); err == nil && len(st.Epochs) == 0 && uuidRe.MatchString(st.NodeUUID) {
 		uuid = st.NodeUUID
 	}
 	if uuid == "" {
@@ -202,18 +208,27 @@ func EnrolByCode(ctx context.Context, path, codeText, agent string, replace bool
 	if _, err := Keygen(path, uuid); err != nil {
 		return err
 	}
-	st, err := loadRaw(path)
+	st, err := enrolLoadRaw(path)
 	if err != nil {
 		return err
 	}
 	signKey := st.SignKey()
 	signPub := signKey.Public().(ed25519.PublicKey)
-	nodeBoxPub, _ := cc.X25519Public(st.NodeBoxSk)
-	ephPub, _ := cc.X25519Public(st.PendingEphSk)
-	payload, _ := json.Marshal(map[string]string{
+	nodeBoxPub, err := x25519Public(st.NodeBoxSk)
+	if err != nil {
+		return err
+	}
+	ephPub, err := x25519Public(st.PendingEphSk)
+	if err != nil {
+		return err
+	}
+	payload, err := apiMarshal(map[string]string{
 		"node_uuid": uuid, "sign_pub": base64.StdEncoding.EncodeToString(signPub), "box_pub": base64.StdEncoding.EncodeToString(nodeBoxPub),
 		"eph_pub": base64.StdEncoding.EncodeToString(ephPub), "instance_id": st.InstanceID,
 	})
+	if err != nil {
+		return runtimeError("encode enrolment request", err)
+	}
 	if _, _, err := cl.call(ctx, "enrol_code", octet, func(reqCtx []byte) ([]byte, error) {
 		return cc.Seal(boxPub, "enrol_code", string(reqCtx), payload)
 	}, signKey); err != nil {
@@ -223,7 +238,10 @@ func EnrolByCode(ctx context.Context, path, codeText, agent string, replace bool
 		onSAS(SAS(uuid, signPub, nodeBoxPub))
 	}
 
-	status, _ := json.Marshal(map[string]string{"node_uuid": uuid})
+	status, err := apiMarshal(map[string]string{"node_uuid": uuid})
+	if err != nil {
+		return runtimeError("encode enrolment status request", err)
+	}
 	deadline := time.Now().Add(EnrolWait)
 	for {
 		rb, h, err := cl.call(ctx, "enrol_code_status", "application/json", func([]byte) ([]byte, error) { return status, nil }, nil)
@@ -300,12 +318,15 @@ func (cl *codeClient) install(st *State, body []byte, h http.Header, boxPub []by
 	st.Enrolled = false
 	// A previous enrolment's (or MAIN's) URL sets are never dialled.
 	st.KnownGoodURLs = nil
-	return st.Save()
+	return runtimeError("save enrolled identity", st.Save())
 }
+
+var enrolRandom = rand.Read
+var enrolLoadRaw = loadRaw
 
 func newUUID() (string, error) {
 	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
+	if _, err := enrolRandom(b); err != nil {
 		return "", err
 	}
 	b[6] = b[6]&0x0f | 0x40

@@ -74,19 +74,12 @@ func TestFetchAssetVerifiesSHA256(t *testing.T) {
 		switch r.URL.Path {
 		case "/xc_node-linux-amd64":
 			w.Write(blob)
-		case "/SHA256SUMS":
-			io.WriteString(w, "0000000000000000000000000000000000000000000000000000000000000000  other-asset\n"+sumHex+"  xc_node-linux-amd64\n")
 		default:
 			w.WriteHeader(404)
 		}
 	}))
 	defer srv.Close()
 	ctx := context.Background()
-
-	got, err := expectedSHA(ctx, srv.Client(), srv.URL+"/SHA256SUMS", "xc_node-linux-amd64")
-	if err != nil || got != sumHex {
-		t.Fatalf("expectedSHA = %q, %v; want %q", got, err, sumHex)
-	}
 
 	dest := filepath.Join(t.TempDir(), ".xc_node.new")
 	if err := fetchAsset(ctx, srv.Client(), srv.URL, "xc_node-linux-amd64", sumHex, dest); err != nil {
@@ -102,13 +95,6 @@ func TestFetchAssetVerifiesSHA256(t *testing.T) {
 	}
 	if _, err := os.Stat(bad); !os.IsNotExist(err) {
 		t.Fatal("a SHA-mismatched download must leave no file")
-	}
-}
-
-func TestSelfHealFailsClosedWithoutSignedManifestTrust(t *testing.T) {
-	a := &Agent{SelfHealRepo: "owner/repo"}
-	if err := a.selfHeal(context.Background()); !errors.Is(err, errSignedSelfHealUnavailable) {
-		t.Fatalf("selfHeal error = %v", err)
 	}
 }
 
@@ -168,15 +154,13 @@ func TestInstallAgentBinaryStagesTrialAndPrev(t *testing.T) {
 }
 
 func TestInstallFanoutRenames(t *testing.T) {
-	tools := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tools, "pkill"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
 	dir := t.TempDir() + "/"
 	os.MkdirAll(dir, 0o755)
 	newPath := dir + ".xc_fanout.new"
 	os.WriteFile(newPath, []byte("FANOUT"), 0o755)
+	oldStop := stopInstalledFanout
+	stopInstalledFanout = func() error { return nil }
+	t.Cleanup(func() { stopInstalledFanout = oldStop })
 	if err := installFanout(dir, newPath); err != nil {
 		t.Fatal(err)
 	}
@@ -267,5 +251,12 @@ func TestHealTargetMissingFanout(t *testing.T) {
 		if tag != c.wantTag || agent != c.wantAgent {
 			t.Errorf("%s: healTarget=%q/%v want %q/%v", c.name, tag, agent, c.wantTag, c.wantAgent)
 		}
+	}
+}
+
+func TestSelfHealFailsClosedWithoutSignedManifestTrust(t *testing.T) {
+	a := &Agent{SelfHealRepo: "owner/repo"}
+	if err := a.selfHeal(context.Background()); !errors.Is(err, errSignedSelfHealUnavailable) {
+		t.Fatalf("selfHeal error = %v", err)
 	}
 }

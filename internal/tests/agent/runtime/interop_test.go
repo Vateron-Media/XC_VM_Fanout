@@ -28,7 +28,7 @@ import (
 // replica's blocklist and whole sections, secrets included. Opt-in, with the
 // panel's test database (XCVM_TEST_DB_DSN, _USER, _PASS, as its unit suite):
 //
-//	XCVM_PANEL_DIR=/path/to/XC_VM go test ./internal/agent/runtime -run Interop -v
+//	XCVM_PANEL_DIR=/path/to/XC_VM GOWORK=off go run ./internal/tests test ./internal/agent/runtime -run Interop -v
 func TestInteropWithPanel(t *testing.T) {
 	panel := os.Getenv("XCVM_PANEL_DIR")
 	if panel == "" {

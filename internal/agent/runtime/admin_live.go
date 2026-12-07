@@ -29,9 +29,10 @@ var (
 func (a *Agent) fanoutRequest(ctx context.Context, method, path string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, "http://fanout"+path, nil)
 	if err != nil {
-		return nil, err
+		return nil, runtimeError("build fanout request", err)
 	}
-	return fanoutClient(a.FanoutCtl).Do(req)
+	res, err := fanoutClient(a.FanoutCtl).Do(req)
+	return res, runtimeError("send fanout request", err)
 }
 
 // adminLiveReady is live.php's readiness gate (lines 107–178) over the fanout
@@ -87,12 +88,16 @@ func (a *Agent) fanoutPlaylistOnce(ctx context.Context, id string) ([]byte, bool
 	if err != nil {
 		return nil, false
 	}
-	defer resp.Body.Close()
+	defer a.closeResource(resp.Body, "close admin live response for "+id)
 	if resp.StatusCode != http.StatusOK {
 		return nil, false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil || !hlsHasSegment(body) {
+	if err != nil {
+		a.logFailure("read fanout playlist for "+id, err)
+		return nil, false
+	}
+	if !hlsHasSegment(body) {
 		return nil, false
 	}
 	return body, true
@@ -139,9 +144,13 @@ func (a *Agent) serveAdminLive(w http.ResponseWriter, r *http.Request) {
 	ready := a.adminLiveReady(r.Context(), id, wantHLS)
 	if q.Has("odstart") {
 		if ready {
-			_, _ = io.WriteString(w, "1")
+			if _, err := io.WriteString(w, "1"); err != nil {
+				a.logFailure("write live ready response", err)
+			}
 		} else {
-			_, _ = io.WriteString(w, "0")
+			if _, err := io.WriteString(w, "0"); err != nil {
+				a.logFailure("write live not-ready response", err)
+			}
 		}
 		return
 	}
@@ -174,7 +183,7 @@ func (a *Agent) serveAdminLiveTS(w http.ResponseWriter, r *http.Request, adm adm
 		http.NotFound(w, r)
 		return
 	}
-	defer resp.Body.Close()
+	defer a.closeResource(resp.Body, "close admin live response for "+id)
 	if resp.StatusCode != http.StatusOK {
 		http.NotFound(w, r)
 		return
@@ -191,12 +200,12 @@ func (a *Agent) serveAdminLiveTS(w http.ResponseWriter, r *http.Request, adm adm
 			}
 			h.Set(relaySealHeader, relaySealVersion)
 			w.WriteHeader(http.StatusOK)
-			_ = streamRelaySealed(w, resp.Body, key)
+			a.logFailure("seal admin live stream "+id, streamRelaySealed(w, resp.Body, key))
 			return
 		}
 	}
 	w.WriteHeader(http.StatusOK)
-	flushCopy(w, resp.Body)
+	a.logFailure("copy admin live stream "+id, flushCopy(w, resp.Body))
 }
 
 // adminPrebufferRequested is live.php's prebuffer trigger: the prebuffer query
@@ -223,14 +232,14 @@ func (a *Agent) serveAdminLiveHLS(w http.ResponseWriter, r *http.Request, adm ad
 			http.NotFound(w, r)
 			return
 		}
-		defer resp.Body.Close()
+		defer a.closeResource(resp.Body, "close admin live response for "+id)
 		if resp.StatusCode != http.StatusOK {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "video/mp2t")
 		w.WriteHeader(http.StatusOK)
-		flushCopy(w, resp.Body)
+		a.logFailure("copy admin live stream "+id, flushCopy(w, resp.Body))
 		return
 	}
 	pl, ok := a.adminHLSPlaylist(r.Context(), id)
@@ -254,7 +263,9 @@ func (a *Agent) serveAdminLiveHLS(w http.ResponseWriter, r *http.Request, adm ad
 	// base64url; the password is policy-sourced, not from the request. Same
 	// false-positive the gateway playlist suppresses (gateway/server.go).
 	// nosemgrep: go.net.xss.no-direct-write-to-responsewriter-taint.no-direct-write-to-responsewriter-taint
-	_, _ = w.Write(out)
+	if _, err := w.Write(out); err != nil {
+		a.logFailure("write admin live playlist", err)
+	}
 }
 
 // rewriteAdminHLS is StreamUtils::generateAdminHLS: each media segment line

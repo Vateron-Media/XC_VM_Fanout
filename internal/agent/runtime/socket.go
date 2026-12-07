@@ -76,28 +76,44 @@ func (a *Agent) callForSocket(ctx context.Context, arrived time.Time, op string,
 	}
 }
 
+var socketListen = net.Listen
+var socketChmod = os.Chmod
+
 // ServeSocket listens on path until ctx ends.
+
 func (a *Agent) ServeSocket(ctx context.Context, path string) error {
-	os.Remove(path) // a stale socket from a previous run
-	l, err := net.Listen("unix", path)
-	if err != nil {
-		return err
+	if err := apiRemove(path); err != nil && !os.IsNotExist(err) {
+		return runtimeError("remove stale local socket", err)
 	}
-	if err := os.Chmod(path, 0o660); err != nil {
-		l.Close()
-		return err
+	l, err := socketListen("unix", path)
+	if err != nil {
+		return runtimeError("listen on local socket", err)
+	}
+	if err := socketChmod(path, 0o660); err != nil {
+		return errors.Join(runtimeError("chmod local socket", err), closeRuntimeResource(l, "close unconfigured local listener"))
 	}
 	srv := &http.Server{Handler: a.socketHandler(), ReadHeaderTimeout: 5 * time.Second}
+	served := make(chan struct{})
+	closed := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
-		srv.Close()
+		select {
+		case <-ctx.Done():
+			closed <- closeRuntimeResource(srv, "close local socket server")
+		case <-served:
+			closed <- nil
+		}
 	}()
 	err = srv.Serve(l)
-	os.Remove(path)
+	close(served)
+	closeErr := <-closed
 	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+		err = nil
 	}
-	return err
+	removeErr := apiRemove(path)
+	if os.IsNotExist(removeErr) {
+		removeErr = nil
+	}
+	return errors.Join(runtimeError("serve local socket", err), closeErr, runtimeError("remove local socket", removeErr))
 }
 
 func (a *Agent) socketHandler() http.Handler {
@@ -149,6 +165,10 @@ func (a *Agent) socketHandler() http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Write(out)
+		n, err := w.Write(out)
+		if err == nil && n != len(out) {
+			err = io.ErrShortWrite
+		}
+		a.logFailure("write local socket response for "+op, err)
 	})
 }

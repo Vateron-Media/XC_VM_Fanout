@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"strconv"
 	"sync"
@@ -57,6 +58,8 @@ func (s *xfileStats) snapshot() (uint64, map[string]uint64) {
 
 // parseXfileUint parses an unsigned decimal exactly as the panel's uint(): no
 // sign, no leading zero (except "0"), at most 16 digits. Anything else is a 400.
+var parseXfileInteger = strconv.ParseInt
+
 func parseXfileUint(s string) (int64, bool) {
 	if s == "" || len(s) > 16 {
 		return 0, false
@@ -69,7 +72,7 @@ func parseXfileUint(s string) (int64, bool) {
 			return 0, false
 		}
 	}
-	v, err := strconv.ParseInt(s, 10, 64)
+	v, err := parseXfileInteger(s, 10, 64)
 	if err != nil {
 		return 0, false
 	}
@@ -142,7 +145,7 @@ func (a *Agent) serveXFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	chunk, total, err := openChunk(path, offset, length)
-	if err == errOffsetPastEnd {
+	if errors.Is(err, errOffsetPastEnd) {
 		w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(total, 10))
 		refuse("offset past end", http.StatusRequestedRangeNotSatisfiable)
 		return
@@ -156,12 +159,9 @@ func (a *Agent) serveXFile(w http.ResponseWriter, r *http.Request) {
 		refuse("no node key", http.StatusServiceUnavailable)
 		return
 	}
-	digestTotal := total
-	if end := offset + int64(len(chunk)); end > digestTotal {
-		digestTotal = end
-	}
+	// openChunk bounds offset+len(chunk) to the size of its opened file.
 	sum := sha256.Sum256(chunk)
-	off, dt := offset, digestTotal
+	off, dt := offset, total
 	doc, err := cc.FileDigestDoc(ticket.Tid, owner, int64(len(chunk)), hex.EncodeToString(sum[:]), now/1000, &off, &dt, hex.EncodeToString(nonce))
 	if err != nil {
 		refuse("digest doc", http.StatusServiceUnavailable)
@@ -194,5 +194,6 @@ func (a *Agent) serveXFile(w http.ResponseWriter, r *http.Request) {
 	// X-Content-Type-Options: nosniff to a node's fetcher agent, never rendered as
 	// a web page (faithful to the PHP owner). Not reflected input; no XSS.
 	// nosemgrep: go.net.xss.no-direct-write-to-responsewriter-taint.no-direct-write-to-responsewriter-taint
-	_, _ = w.Write(body)
+	_, err = w.Write(body)
+	logRuntimeError(a.Logf, "xfile write response", err)
 }

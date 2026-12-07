@@ -3,7 +3,6 @@ package clusteragent
 import (
 	"bufio"
 	"bytes"
-	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -107,9 +106,14 @@ func (ls *laneSpool) compactTail(exclude map[string]bool) (compaction, error) {
 		if exclude[e.Name()] {
 			continue
 		}
-		if info, err := e.Info(); err == nil {
-			total += info.Size()
+		info, err := e.Info()
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return compaction{}, runtimeError("stat compaction source "+e.Name(), err)
 		}
+		total += info.Size()
 		tail = append(tail, e.Name())
 	}
 	if total < ls.lane.Compact {
@@ -126,7 +130,11 @@ func (ls *laneSpool) compactTail(exclude map[string]bool) (compaction, error) {
 	// agent's own P0 writes share it: a compaction that would leave less
 	// than compactReserve free is not begun, rather than fill the disk and
 	// have those writes fail (and their events lost at the source).
-	if free, err := freeSpace(ls.dir); err == nil && free < total+compactReserve {
+	free, err := freeSpace(ls.dir)
+	if err != nil {
+		return compaction{}, ls.compactFailed(runtimeError("measure spool free space", err))
+	}
+	if free < total+compactReserve {
 		return compaction{}, ls.compactFailed(fmt.Errorf("%d MB free, %d MB backlog: no room to compact it", free>>20, total>>20))
 	}
 	m, res, err := ls.stage(tail)
@@ -140,8 +148,7 @@ func (ls *laneSpool) compactTail(exclude map[string]bool) (compaction, error) {
 		// it (housekeep's next pass finishes it, whatever the back-off).
 		// Staging is discarded only while nothing was committed.
 		if _, statErr := os.Stat(ls.manifestPath()); errors.Is(statErr, os.ErrNotExist) {
-			os.RemoveAll(ls.stagingDir())
-			return compaction{}, ls.compactFailed(err)
+			return compaction{}, ls.compactFailed(errors.Join(err, runtimeError("remove uncommitted compaction", removeRuntimeTree(ls.stagingDir()))))
 		}
 		return compaction{}, err
 	}
@@ -206,6 +213,8 @@ const (
 )
 
 // classify reads one spool line; false for a line readSpoolFile would skip.
+var decodeCompactionID = json.Unmarshal
+
 func classify(line []byte) (spoolEvent, bool) {
 	var ev struct {
 		Type string          `json:"type"`
@@ -218,12 +227,22 @@ func classify(line []byte) (spoolEvent, bool) {
 	if json.Unmarshal(ev.D, &d) != nil || d == nil {
 		return spoolEvent{kind: evKeep}, true
 	}
+	validID := true
 	id := func(k string) string {
 		var v any
-		json.Unmarshal(d[k], &v)
+		if len(d[k]) == 0 {
+			return fmt.Sprint(v)
+		}
+		if err := decodeCompactionID(d[k], &v); err != nil {
+			validID = false
+			return ""
+		}
 		return fmt.Sprint(v)
 	}
 	slot := func(key, part string) (spoolEvent, bool) {
+		if !validID {
+			return spoolEvent{kind: evKeep}, true
+		}
 		return spoolEvent{kind: evSlot, key: key, part: part, d: d}, true
 	}
 	switch ev.Type {
@@ -298,17 +317,26 @@ type connRun struct {
 	at          lineAt // the run's last event
 }
 
+var (
+	compactEachLine      = eachLine
+	compactWithPart      = withPart
+	compactReadLineAt    = readLineAt
+	compactCloseFile     = (*os.File).Close
+	compactWriteManifest = writeFile
+)
+
 // stage writes the tail's compaction into the staging directory and returns
 // its manifest; nothing in the lane changes.
 func (ls *laneSpool) stage(tail []string) (*compactManifest, compaction, error) {
 	staging := ls.stagingDir()
-	os.RemoveAll(staging)
+	if err := removeRuntimeTree(staging); err != nil {
+		return nil, compaction{}, runtimeError("remove previous compaction staging", err)
+	}
 	if err := os.MkdirAll(staging, 0o750); err != nil {
 		return nil, compaction{}, err
 	}
 	fail := func(err error) (*compactManifest, compaction, error) {
-		os.RemoveAll(staging)
-		return nil, compaction{}, err
+		return nil, compaction{}, errors.Join(err, runtimeError("remove failed compaction staging", removeRuntimeTree(staging)))
 	}
 
 	// Pass 1: the last event of every key, and the viewers' runs.
@@ -323,7 +351,7 @@ func (ls *laneSpool) stage(tail []string) (*compactManifest, compaction, error) 
 		delete(open, uuid)
 	}
 	for fi, name := range tail {
-		_, err := eachLine(filepath.Join(ls.dir, name), MaxBatchBytes, func(off int64, line []byte) error {
+		_, err := compactEachLine(filepath.Join(ls.dir, name), MaxBatchBytes, func(off int64, line []byte) error {
 			ev, ok := classify(line)
 			if !ok {
 				return nil
@@ -339,7 +367,11 @@ func (ls *laneSpool) stage(tail []string) (*compactManifest, compaction, error) 
 				}
 				if ev.part != "" {
 					var np map[string]json.RawMessage
-					json.Unmarshal(ev.d[ev.part], &np)
+					if raw := ev.d[ev.part]; len(raw) > 0 {
+						if err := json.Unmarshal(raw, &np); err != nil {
+							return runtimeError("decode compacted state fields", err)
+						}
+					}
 					if s.part == nil {
 						s.part = map[string]json.RawMessage{}
 					}
@@ -372,13 +404,15 @@ func (ls *laneSpool) stage(tail []string) (*compactManifest, compaction, error) 
 
 	// Pass 2: write what stays, in order.
 	var sfx [2]byte
-	_, _ = crand.Read(sfx[:]) // only keeps two compactions in one tick apart
+	if _, err := randomBytes(sfx[:]); err != nil {
+		return fail(runtimeError("generate compaction id", err))
+	}
 	gen := fmt.Sprintf("%019d%04x", monotonicNs(), binary.BigEndian.Uint16(sfx[:]))
 	cw := &chunkWriter{dir: staging, prefix: spoolPrefix(tail[0]), gen: gen}
 	var res compaction
 	n = 0
 	for _, name := range tail {
-		_, err := eachLine(filepath.Join(ls.dir, name), MaxBatchBytes, func(_ int64, line []byte) error {
+		_, err := compactEachLine(filepath.Join(ls.dir, name), MaxBatchBytes, func(_ int64, line []byte) error {
 			ev, ok := classify(line)
 			if !ok {
 				return nil
@@ -392,7 +426,7 @@ func (ls *laneSpool) stage(tail []string) (*compactManifest, compaction, error) 
 					return nil
 				}
 				if s.count > 1 && ev.part != "" {
-					merged, err := withPart(line, ev.part, s.part)
+					merged, err := compactWithPart(line, ev.part, s.part)
 					if err != nil {
 						return err
 					}
@@ -411,7 +445,7 @@ func (ls *laneSpool) stage(tail []string) (*compactManifest, compaction, error) 
 				if i != r.first {
 					return nil // folded into the run's first place
 				}
-				last, err := readLineAt(filepath.Join(ls.dir, tail[r.at.file]), r.at)
+				last, err := compactReadLineAt(filepath.Join(ls.dir, tail[r.at.file]), r.at)
 				if err != nil {
 					return err
 				}
@@ -420,8 +454,7 @@ func (ls *laneSpool) stage(tail []string) (*compactManifest, compaction, error) 
 			return cw.write(line)
 		})
 		if err != nil {
-			cw.close()
-			return fail(err)
+			return fail(errors.Join(err, cw.close()))
 		}
 	}
 	if err := cw.close(); err != nil {
@@ -436,6 +469,8 @@ func (ls *laneSpool) stage(tail []string) (*compactManifest, compaction, error) 
 }
 
 // withPart is the event line with its d[part] replaced by merged.
+var compactMarshal = json.Marshal
+
 func withPart(line []byte, part string, merged map[string]json.RawMessage) ([]byte, error) {
 	var top, d map[string]json.RawMessage
 	if err := json.Unmarshal(line, &top); err != nil {
@@ -445,13 +480,13 @@ func withPart(line []byte, part string, merged map[string]json.RawMessage) ([]by
 		return nil, err
 	}
 	var err error
-	if d[part], err = json.Marshal(merged); err != nil {
+	if d[part], err = compactMarshal(merged); err != nil {
 		return nil, err
 	}
-	if top["d"], err = json.Marshal(d); err != nil {
-		return nil, err
+	if top["d"], err = compactMarshal(d); err != nil {
+		return nil, runtimeError("encode compaction record", err)
 	}
-	return json.Marshal(top)
+	return compactMarshal(top)
 }
 
 // spoolPrefix is a spool file name's first field (the writer's clock), under
@@ -464,12 +499,12 @@ func spoolPrefix(name string) string {
 	return name
 }
 
-func readLineAt(path string, at lineAt) ([]byte, error) {
+func readLineAt(path string, at lineAt) (data []byte, result error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(f, "close spool source "+path)) }()
 	b := make([]byte, at.n)
 	if _, err := f.ReadAt(b, at.off); err != nil {
 		return nil, err
@@ -505,7 +540,9 @@ func (cw *chunkWriter) write(line []byte) error {
 		cw.f, cw.w, cw.n, cw.bytes = f, bufio.NewWriterSize(f, 64<<10), 0, 0
 		cw.names = append(cw.names, name)
 	}
-	cw.w.Write(line)
+	if _, err := cw.w.Write(line); err != nil {
+		return runtimeError("write compacted event", err)
+	}
 	if err := cw.w.WriteByte('\n'); err != nil {
 		return err
 	}
@@ -524,24 +561,22 @@ func (cw *chunkWriter) close() error {
 	f := cw.f
 	cw.f = nil
 	if err := cw.w.Flush(); err != nil {
-		f.Close()
-		return err
+		return errors.Join(err, runtimeError("close failed compaction chunk", compactCloseFile(f)))
 	}
 	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+		return errors.Join(err, runtimeError("close failed compaction chunk", compactCloseFile(f)))
 	}
-	return f.Close()
+	return compactCloseFile(f)
 }
 
 // commit writes the manifest (aside, synced, renamed in): from here the
 // compaction is rolled forward, even after a crash.
 func (ls *laneSpool) commit(m *compactManifest) error {
-	b, err := json.Marshal(m)
+	b, err := compactMarshal(m)
 	if err != nil {
-		return err
+		return runtimeError("encode compaction manifest", err)
 	}
-	return writeFile(ls.manifestPath(), b, fileWrite{perm: 0o640, mustSyncDir: true})
+	return compactWriteManifest(ls.manifestPath(), b, fileWrite{perm: 0o640, mustSyncDir: true})
 }
 
 // rollForward replaces the tail by its compaction: the replaced files go,
@@ -577,7 +612,9 @@ func (ls *laneSpool) rollForward(m *compactManifest) error {
 	if err := syncDir(ls.dir); err != nil {
 		return err
 	}
-	os.RemoveAll(staging)
+	if err := removeRuntimeTree(staging); err != nil {
+		return runtimeError("remove compaction staging", err)
+	}
 	if err := os.Remove(ls.manifestPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -602,8 +639,7 @@ func (ls *laneSpool) abandon(m *compactManifest, cause error) error {
 	if err := syncDir(filepath.Dir(ls.manifestPath())); err != nil {
 		return errors.Join(cause, err)
 	}
-	os.RemoveAll(ls.stagingDir())
-	return fmt.Errorf("%w; compaction given up, the tail is as it was", cause)
+	return fmt.Errorf("%w; compaction given up, the tail is as it was", errors.Join(cause, runtimeError("remove abandoned compaction", removeRuntimeTree(ls.stagingDir()))))
 }
 
 // recoverCompaction finishes a committed compaction a crash interrupted, or
@@ -623,9 +659,7 @@ func (ls *laneSpool) recoverCompaction() error {
 	if err := json.Unmarshal(b, &m); err != nil {
 		// Renamed in only once complete and synced, so this is not a crash's
 		// doing. Nothing can be rolled forward: the files are left as they are.
-		os.RemoveAll(ls.stagingDir())
-		os.Remove(ls.manifestPath())
-		return fmt.Errorf("unreadable compaction manifest removed: %w", err)
+		return errors.Join(runtimeError("decode compaction manifest", err), runtimeError("remove unreadable compaction staging", removeRuntimeTree(ls.stagingDir())), removeRuntimeFile(ls.manifestPath()))
 	}
 	return ls.rollForward(&m)
 }
@@ -637,21 +671,24 @@ func writeSkip(dir string, count int, tag string) error {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
-	line, _ := json.Marshal(map[string]any{"type": "skip", "t": time.Now().UnixMilli(), "d": map[string]int{"count": count}})
+	line, err := compactMarshal(map[string]any{"type": "skip", "t": time.Now().UnixMilli(), "d": map[string]int{"count": count}})
+	if err != nil {
+		return runtimeError("encode spool skip", err)
+	}
 	name := fmt.Sprintf("%019d-skip-%s.ndjson", 0, tag)
 	return writeFile(filepath.Join(dir, name), append(line, '\n'), fileWrite{perm: 0o640})
 }
 
 // syncDir makes the renames in a directory durable. A variable, as is
 // moveChunk, so the tests can have them fail.
-var syncDir = func(dir string) error {
+var syncDir = func(dir string) (result error) {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	if err := d.Sync(); err != nil && !errors.Is(err, os.ErrInvalid) {
-		return err
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(d, "close synced directory "+dir)) }()
+	if err := d.Sync(); err != nil {
+		return runtimeError("sync directory "+dir, err)
 	}
 	return nil
 }
@@ -662,12 +699,12 @@ var moveChunk = os.Rename
 // eachLine calls fn with each non-blank line of a file, trimmed, and where it
 // starts; a line longer than max is skipped, and the file read on. line is
 // valid only during the call. It returns the bytes read.
-func eachLine(path string, max int, fn func(off int64, line []byte) error) (int64, error) {
+func eachLine(path string, max int, fn func(off int64, line []byte) error) (read int64, result error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
 	}
-	defer f.Close()
+	defer func() { result = joinIOErrors(result, closeRuntimeResource(f, "close spool source "+path)) }()
 	r := bufio.NewReaderSize(f, 64<<10)
 	var start, pos int64
 	var buf []byte
