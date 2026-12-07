@@ -188,6 +188,7 @@ Use these commands instead of plain `go test` so tests compile in the original p
 make test                         # all unit tests (some use local sockets)
 make test TEST_FLAGS="-race"       # with the race detector
 make test TEST_FLAGS="-cover"      # per-package coverage
+make coverage                     # require exact 100% in the main Go module
 make vet                          # analyze source and tests
 ```
 

@@ -29,11 +29,20 @@ packages; plain `go test` cannot use this layout:
 make test                         # all unit tests
 make test TEST_FLAGS="-race"       # with the race detector (do this before a release)
 make test TEST_FLAGS="-cover"      # per-package statement coverage
+make coverage                     # require exact 100% in the main Go module
 GOWORK=off go run ./internal/tests test -v ./internal/fanout/server -run TestOverlay   # one package / one test, verbose
 ```
 
 Most tests need no external service or manually configured sockets. Some use local loopback
 listeners and therefore need permission to create sockets. Each test starts its own fixtures.
+
+`make coverage` runs all unit tests and fails if any executable statement in
+the main Go module is uncovered, including agent, CLI, shared code and test utilities.
+The separate `test/` module is outside this check. CI uses the same check. Set
+`COVERAGE_FILE=/path/coverage.out` to keep the profile at a chosen location;
+`make check-coverage COVERAGE_FILE=/path/coverage.out` checks an existing profile.
+The gate merges duplicate counters from dependency packages and checks each block
+rather than a rounded percentage.
 
 ### What each package tests
 

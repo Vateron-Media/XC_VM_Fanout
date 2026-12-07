@@ -16,7 +16,7 @@ binary-installation mechanism.
 nginx proxies viewer requests to the **client socket** (`-sock`). The key trick is
 `X-Accel-Redirect`: `live.php` authorizes the viewer and **hands nginx an internal URL** of the form
 
-```
+```text
 /xc_fanout/<id>?c=<uuid>&prebuffer=<sec>
 ```
 
@@ -108,15 +108,13 @@ This explains the boundary for that header; it does not prove a session byte lim
    than the source eventually exhausts history. Keep timing, size, curl exit code,
    prebuffer, timeouts and `/connections` snapshots.
 
-
-
 ## Installing and updating the binary
 
 The sources live in this repository; **compiled binaries are GitHub Release assets** (they are
 not committed to the tree, `dist/` is in `.gitignore`). The panel installs and updates the
 daemon with the command:
 
-```
+```bash
 console.php fanout_binary          # install/update to the latest release
 console.php fanout_binary force     # reinstall the same version
 ```

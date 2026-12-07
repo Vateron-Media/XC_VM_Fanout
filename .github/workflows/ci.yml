@@ -44,8 +44,8 @@ jobs:
       - name: vet
         run: make vet
 
-      - name: test
-        run: make test TEST_FLAGS="-count=1"
+      - name: test and require 100% main Go module coverage
+        run: make coverage TEST_FLAGS="-count=1" COVERAGE_FILE=/tmp/fanout-ci-coverage.out
 
       # The race detector is where the concurrency this daemon is built on gets
       # checked: one ring, one producer, and a reader per viewer. -p 1 keeps the
