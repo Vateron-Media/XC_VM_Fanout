@@ -72,7 +72,7 @@ therefore records full registration as `BLOCKED` with `--topology cluster`.
 Existing interoperability checks on a prepared PC:
 
 ```bash
-XCVM_PANEL_DIR=/path/to/XC_VM GOWORK=off go test -count=1 ./internal/agent/runtime/
+XCVM_PANEL_DIR=/path/to/XC_VM GOWORK=off go run ./internal/tests test -count=1 ./internal/agent/runtime/
 ```
 
 Supply the panel test dependencies, including database/Redis where used. These

@@ -12,7 +12,7 @@ encrypted HLS) and lifecycle (grace reaping, viewer reconciliation, rate telemet
 eviction, teardown).
 
 Nothing here touches the production module — `test/` is a **separate Go module**, so
-`go build ./...` / `go test ./...` at the repo root are unaffected.
+`go build ./...` / `GOWORK=off go run ./internal/tests test ./...` at the repo root are unaffected.
 
 ## Layout
 

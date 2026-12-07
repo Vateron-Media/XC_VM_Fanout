@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := help
 PYTHON ?= python3
 GO ?= go
+TEST_FLAGS ?=
 # Keep bench caches writable in restricted shells; explicit Go env overrides win.
 export GOCACHE ?= /tmp/fanout-go-cache-$(shell id -u)
 export GOMODCACHE ?= /tmp/fanout-go-modcache-$(shell id -u)
@@ -21,12 +22,14 @@ BASELINE ?=
 SCENARIO ?=
 THRESHOLDS ?=
 
-.PHONY: help build diagrams test-core doctor selftest catalog-selftest detector-negative run scenario scenarios smoke regression load soak negative plot check-capture sources-start sources-catalog sources-status sources-fault sources-stop
+.PHONY: help build diagrams test vet test-core doctor selftest catalog-selftest detector-negative run scenario scenarios smoke regression load soak negative plot check-capture sources-start sources-catalog sources-status sources-fault sources-stop
 
 help:
 	@printf '%s\n' \
 	  'make build                    Build fanout, agent, node (Go >= 1.23)' \
 	  'make diagrams                 Render architecture PNG/SVG (requires Graphviz)' \
+	  'make test [TEST_FLAGS="-race -cover"] Run all Go tests from internal/tests' \
+	  'make vet                      Analyze source and relocated Go tests' \
 	  'make test-core                Run buffer/config/media tests with Go race detector' \
 	  'make doctor                   Probe sockets and dist binary versions' \
 	  'make selftest                 Check moving/frozen generators without sockets' \
@@ -51,11 +54,17 @@ build:
 	CGO_ENABLED=0 GOWORK=off $(GO) build -o "$(BIN_DIR)/xc_agent" ./cmd/xc_agent
 	CGO_ENABLED=0 GOWORK=off $(GO) build -o "$(BIN_DIR)/xc_node" ./cmd/xc_node
 
+test:
+	GOWORK=off GO="$(GO)" $(GO) run ./internal/tests test $(TEST_FLAGS) ./...
+
+vet:
+	GOWORK=off GO="$(GO)" $(GO) run ./internal/tests vet ./...
+
 test-core:
 	@mkdir -p "$(OUT)"
-	GOWORK=off $(GO) test -race -json ./internal/fanout/hub ./internal/fanout/ingest ./internal/fanout/config \
+	GOWORK=off GO="$(GO)" $(GO) run ./internal/tests test -race -json ./internal/fanout/hub ./internal/fanout/ingest ./internal/fanout/config \
 	  ./internal/media/ts/... ./internal/media/fmp4 ./internal/media/hlscrypt ./internal/shared/... > "$(OUT)/core-race.jsonl"
-	GOWORK=off $(GO) test -race -json ./internal/fanout/server \
+	GOWORK=off GO="$(GO)" $(GO) run ./internal/tests test -race -json ./internal/fanout/server \
 	  -run '^(TestEvents.*|TestHLSSegmentCache.*|TestGateDropsSegmentCache|TestReRegisteringWithTheSameKeyKeepsTheCache|TestApplyConfigShrinkKeepsViewersInsideTheNewRing|TestIdleStopRespectsRefsAndAccess|TestIdleStopReleasesTheRing)$$' > "$(OUT)/handlers-race.jsonl"
 	@printf 'Test results: %s/core-race.jsonl and %s/handlers-race.jsonl\n' "$(OUT)" "$(OUT)"
 

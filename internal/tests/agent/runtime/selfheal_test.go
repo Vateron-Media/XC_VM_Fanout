@@ -168,6 +168,11 @@ func TestInstallAgentBinaryStagesTrialAndPrev(t *testing.T) {
 }
 
 func TestInstallFanoutRenames(t *testing.T) {
+	tools := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tools, "pkill"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
 	dir := t.TempDir() + "/"
 	os.MkdirAll(dir, 0o755)
 	newPath := dir + ".xc_fanout.new"

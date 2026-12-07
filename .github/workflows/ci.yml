@@ -42,17 +42,17 @@ jobs:
         run: GOWORK=off go build ./...
 
       - name: vet
-        run: GOWORK=off go vet ./...
+        run: make vet
 
       - name: test
-        run: GOWORK=off go test -count=1 ./...
+        run: make test TEST_FLAGS="-count=1"
 
       # The race detector is where the concurrency this daemon is built on gets
       # checked: one ring, one producer, and a reader per viewer. -p 1 keeps the
       # packages from competing for CPU, which is what makes the process and
       # timing tests (internal/fanout/puller especially) flaky on a two-core runner.
       - name: test -race
-        run: GOWORK=off go test -count=1 -race -p 1 ./...
+        run: GOWORK=off go run ./internal/tests test -count=1 -race -p 1 ./...
 
       # The release builds four static binaries; a cross-compile break (a 32-bit
       # overflow, say) is invisible to everything above.
@@ -121,4 +121,4 @@ jobs:
       - name: Install redis-server
         run: sudo apt-get update -q && sudo apt-get install -y -q redis-server
       - name: test against the panel
-        run: go test -count=1 ./internal/agent/runtime/
+        run: GOWORK=off go run ./internal/tests test -count=1 ./internal/agent/runtime/

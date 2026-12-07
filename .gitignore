@@ -3,6 +3,7 @@
 /out/
 *.log
 graphify-out/
+internal/fanout/gateway/p0/*
 
 # Python bytecode and local test caches.
 __pycache__/

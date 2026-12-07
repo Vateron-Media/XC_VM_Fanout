@@ -55,7 +55,7 @@ exit
 В этом репозитории нет самостоятельного production-сервера MAIN для enrolment и выдачи подписанной реплики. `run -role main` — data-plane relay, а не замена API панели. Поэтому `--topology cluster` в локальном раннере сохраняет `BLOCKED` для регистрации, не выдаёт успешный кластерный результат. Для существующих проверок совместимости на подготовленном ПК:
 
 ```bash
-XCVM_PANEL_DIR=/path/to/XC_VM GOWORK=off go test -count=1 ./internal/agent/runtime/
+XCVM_PANEL_DIR=/path/to/XC_VM GOWORK=off go run ./internal/tests test -count=1 ./internal/agent/runtime/
 ```
 
 Нужны зависимости interop-тестов из XC_VM, включая БД/Redis там, где их используют тесты; это ещё не проверка свежего видео через два LB. Порядок ролей и схема связей: [10](10-cluster-roles.md), [11](11-diagrams.md).

@@ -26,8 +26,8 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 TARGETS=(amd64 arm64 armv7 386)
 
 echo ">>> xc_fanout $VERSION  ($(go version | awk '{print $3}'))"
-echo ">>> go test ./..."
-go test ./...
+echo ">>> GOWORK=off go run ./internal/tests test ./..."
+GOWORK=off go run ./internal/tests test ./...
 
 for T in "${TARGETS[@]}"; do
   GOARM=""

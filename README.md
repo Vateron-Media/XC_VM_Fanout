@@ -180,11 +180,15 @@ all running producers automatically.
 
 ## Testing
 
+Go tests are stored in `internal/tests/`, mirroring the source packages. The Go runner
+uses `-overlay` to preserve package-private access and needs only the Go toolchain.
+Use these commands instead of plain `go test` so tests compile in the original packages.
+
 ```bash
-go test ./...          # unit tests — fast, no network or daemon needed
-go test -race ./...    # with the race detector — run before every release
-go test -cover ./...   # per-package coverage
-go vet ./...
+make test                         # all unit tests (some use local sockets)
+make test TEST_FLAGS="-race"       # with the race detector
+make test TEST_FLAGS="-cover"      # per-package coverage
+make vet                          # analyze source and tests
 ```
 
 What each package tests, how the `ffmpeg` paths are exercised (a fake stand-in for

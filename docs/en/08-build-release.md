@@ -14,18 +14,22 @@
 
 ```bash
 go run ./cmd/xc_fanout -h   # list of flags
-go vet ./...                # static analysis
+make vet                  # static analysis
 ```
 
 ## Testing
 
-Tests live next to the code (`*_test.go`) in every internal package. The common commands:
+Go tests live in `internal/tests/`, mirroring the source packages (for example,
+`internal/tests/fanout/front/` tests `internal/fanout/front/`). The runner is written
+in Go and uses `-overlay` to keep tests in their original packages.
+Run these commands from the repository root. The runner compiles tests in the original
+packages; plain `go test` cannot use this layout:
 
 ```bash
-go test ./...                       # all unit tests
-go test -race ./...                 # with the race detector (do this before a release)
-go test -cover ./...                # per-package statement coverage
-go test -v ./internal/fanout/server -run TestOverlay   # one package / one test, verbose
+make test                         # all unit tests
+make test TEST_FLAGS="-race"       # with the race detector (do this before a release)
+make test TEST_FLAGS="-cover"      # per-package statement coverage
+GOWORK=off go run ./internal/tests test -v ./internal/fanout/server -run TestOverlay   # one package / one test, verbose
 ```
 
 Most tests need no external service or manually configured sockets. Some use local loopback
@@ -64,12 +68,12 @@ ffmpeg is exercised two ways, on purpose:
   encode path was exercised or skipped, rather than silently passing.
 
 Debug logging is off during tests; a test that wants to assert on log output enables it and
-captures the log writer (see `internal/fanout/dlog/*_test.go` for the pattern).
+captures the log writer (see `internal/tests/fanout/dlog/*_test.go` for the pattern).
 
 ### End-to-end bench
 
 Beyond the unit tests, [`test/`](../../test/) is a self-contained **end-to-end bench** (a separate
-Go module, so it never affects `go test ./...` at the root): a fake live origin server plus the real
+Go module, so it never affects `GOWORK=off go run ./internal/tests test ./...` at the root): a fake live origin server plus the real
 daemon wired together under Docker Compose, covering selected modes — direct pull, HLS remux,
 failover, off-air, push/ingest, encrypted HLS, grace reaping, rate telemetry, stalled-viewer
 eviction and teardown. See [`test/README.md`](../../test/README.md) for that suite and
@@ -97,7 +101,7 @@ git tag "$VERSION" && git push --tags        # tag WITHOUT the "v" prefix — pr
 What `release.sh` does:
 
 1. takes the version from its argument or from `VERSION` (`VERSION="${1:-$(cat VERSION)}"`);
-2. runs `go test ./...`;
+2. runs `GOWORK=off go run ./internal/tests test ./...`;
 3. builds static `xc_fanout`, `xc_agent`, and `xc_node` binaries for each target architecture;
 4. computes the checksums `dist/SHA256SUMS`.
 
@@ -110,17 +114,15 @@ it needs to update).
 Pushing a tag of the form `[0-9]*` (the value from `VERSION`) triggers the workflow
 [`.github/workflows/release.yml`](../../.github/workflows/release.yml):
 
-1. checkout of the full history with tags (`fetch-depth: 0`), install Go 1.21;
+1. checkout of the full history with tags (`fetch-depth: 0`), install the Go version from `go.mod`;
 2. `./release.sh "${GITHUB_REF_NAME}"` — rebuild of binaries and checksums;
 3. changelog generation — the commits between the previous and current tag are collected into the release body;
 4. publish the three binary families and `dist/SHA256SUMS` to a **GitHub Release**
    via `softprops/action-gh-release`, with that changelog as the description.
 
-Current workflow mismatch: the checked-in CI and release workflows still install Go 1.21,
-although the root module requires Go 1.23. The CI interop job also names the old
-`internal/clusteragent` package, now `internal/agent/runtime`. Go may download a newer toolchain
-automatically, but the pinned version does not match the project requirement; the interop job's
-package path is definitely invalid. The local media bench is not run in workflows.
+CI and release use the Go version from `go.mod` and run tests through
+`go run ./internal/tests`. The interop job checks `internal/agent/runtime`
+against a prepared panel. The local media bench is not run in workflows.
 
 ### Changelog
 

@@ -7,6 +7,8 @@ The source tree is grouped by runtime responsibility:
 - `media/` — transport-stream, HLS, fMP4, source and remux primitives.
 - `shared/` — small packages used by more than one runtime.
 - `testkit/` — fixtures and adapters used only by tests.
+- `tests/` — Go test files, mirroring the source paths (`tests/fanout/front/`
+  tests `fanout/front/`; `tests/cmd/` tests the top-level `cmd/` packages).
 
 Dependencies should point down this list: applications may compose domain packages;
 domain packages may use `media` and `shared`; production packages must not import
@@ -16,3 +18,14 @@ not by importing one another.
 `agent/runtime` is the remaining migration seam. New unrelated behaviour should not
 be added directly to its `Agent` type: prefer a focused package with state owned by
 that package, then let the runtime compose it.
+
+Run `make test`, `make test TEST_FLAGS="-race -cover"`, or `make vet` from the
+repository root. For a single package or test, use
+`GOWORK=off go run ./internal/tests test -v ./internal/fanout/front -run TestName`.
+The runner uses Go's `-overlay` to compile the relocated tests in their original
+packages, preserving private access, working directories and fixture paths. It
+does not copy files into the source tree. Add new `*_test.go` files under
+`internal/tests/`, following the same layout; `testdata` stays with the source.
+
+Plain `go test` and `go vet` do not load this overlay; use the commands above.
+Coverage still refers to the production source paths.
