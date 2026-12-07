@@ -29,3 +29,12 @@ does not copy files into the source tree. Add new `*_test.go` files under
 
 Plain `go test` and `go vet` do not load this overlay; use the commands above.
 Coverage still refers to the production source paths.
+
+VS Code's workspace settings configure `internal/tests/gopackagesdriver.sh` for
+`gopls`. It uses Go's package-driver protocol to associate the physical test files
+with their source packages, including unsaved editor buffers. Private symbols,
+diagnostics and navigation work without copying tests into the source tree.
+After updating an already open workspace, run **Go: Restart Language Server** if
+old diagnostics remain. Other editors can set `GOPACKAGESDRIVER` to the absolute
+path of this script. Run tests with the runner commands above; native IDE test
+actions also need the execution overlay.

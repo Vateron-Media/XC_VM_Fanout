@@ -1,0 +1,5 @@
+{
+  "go.toolsEnvVars": {
+    "GOPACKAGESDRIVER": "${workspaceFolder}/internal/tests/gopackagesdriver.sh"
+  }
+}

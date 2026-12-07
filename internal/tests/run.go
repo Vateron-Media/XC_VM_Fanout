@@ -144,6 +144,16 @@ func run(args []string) (result error) {
 	if err != nil {
 		return err
 	}
+	if args[0] == "--packagesdriver" {
+		dir := root
+		if configured := os.Getenv("FANOUT_TEST_ROOT"); configured != "" {
+			root = configured
+		}
+		if configured := os.Getenv("FANOUT_DRIVER_DIR"); configured != "" {
+			dir = configured
+		}
+		return editorDriver(root, dir, args[1:], os.Stdin, os.Stdout)
+	}
 	mapping, err := testOverlay(root)
 	if err != nil {
 		return err
