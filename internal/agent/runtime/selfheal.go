@@ -19,8 +19,6 @@ import (
 
 const maxSelfHealAssetBytes = 256 << 20
 
-var errSignedSelfHealUnavailable = errors.New("clusteragent: self-heal disabled until a trusted signed release manifest is configured")
-
 // Binary self-heal (plan P2): a serve-only node keeps its own xc_node binary
 // current with no PHP (replacing console.php fanout_binary + the root_signals
 // self-heal). It resolves the release the fleet allows, downloads the arch
@@ -344,87 +342,103 @@ var SelfHealEvery = time.Hour
 // probeBinary runs `<path> version` to confirm the downloaded binary runs on
 // this node (ArtefactStage's `runs`), and reports whether it advertises the
 // `reached` feature (then its trial waits for it to reach MAIN, not just last).
-func probeBinary(ctx context.Context, path string) (reach, ok bool) {
+func probeBinary(ctx context.Context, path string) (reach bool, err error) {
 	// `agent version`: cmd/xc_node routes that to the agent, whose version prints
 	// the `features:` line (a bare `version` on the merged binary prints none).
 	out, err := exec.CommandContext(ctx, path, "agent", "version").CombinedOutput()
 	if err != nil {
-		return false, false
+		return false, fmt.Errorf("probe downloaded binary: %w", err)
 	}
-	return strings.Contains(string(out), FeatureReached), true
+	return strings.Contains(string(out), FeatureReached), nil
 }
+
+var selfHealExecutable = os.Executable
 
 // selfHeal resolves, downloads, verifies and installs a newer node binary from
 // GitHub, with no PHP — the Go port of `console.php fanout_binary`. A no-op when
 // not configured (not a serve-only node). The same xc_node asset installs under
 // both the fanout path (rename + respawn) and the agent's own (stage + run.sh
 // trial / .prev rollback); canary/pin come from the replica settings.
-func (a *Agent) selfHeal(ctx context.Context) error {
+func (a *Agent) selfHeal(ctx context.Context) (result error) {
 	if a.SelfHealRepo == "" {
 		return nil
 	}
-	// SHA256SUMS is controlled by the same release that contains the binary and
-	// is not an authenticity check. Fail closed until XCSEC-5's external trust
-	// key and signed-manifest contract are available to this repository.
-	return errSignedSelfHealUnavailable
-}
-
-func (a *Agent) unsignedSelfHeal(ctx context.Context) error {
 	s := a.replicaSettings()
-	canary, _ := settingInt(s["lb_binary_canary_server"])
-	pin, _ := s["lb_release_pin"].(string)
-	serverID, _ := strconv.ParseInt(a.node.serverID, 10, 64)
+	var canary int64
+	if v, exists := s["lb_binary_canary_server"]; exists {
+		var ok bool
+		canary, ok = settingInt(v)
+		if !ok {
+			return errors.New("clusteragent: invalid binary canary server setting")
+		}
+	}
+	pin, pinOK := s["lb_release_pin"].(string)
+	if s["lb_release_pin"] != nil && !pinOK {
+		return errors.New("clusteragent: invalid binary release pin setting")
+	}
+	serverIDText := a.node.serverID
+	if serverIDText == "" && a.Client != nil && a.Client.State != nil {
+		serverIDText = strconv.FormatInt(a.Client.State.ServerID, 10)
+	}
+	serverID, err := strconv.ParseInt(serverIDText, 10, 64)
+	if err != nil {
+		return runtimeError("parse self-heal server ID", err)
+	}
+	if a.node.binary == "" {
+		return errors.New("clusteragent: self-heal fanout binary path is empty")
+	}
 	api := "https://api.github.com/repos/" + a.SelfHealRepo + "/releases?per_page=100"
 	tags, err := listReleases(ctx, http.DefaultClient, api, a.SelfHealChannel)
 	if err != nil {
-		return err
+		return runtimeError("list self-heal releases", err)
 	}
 	_, statErr := os.Stat(a.node.binary)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return runtimeError("stat installed fanout", statErr)
+	}
 	tag, alsoAgent := healTarget(tags, canary, serverID, pin, a.Version, errors.Is(statErr, os.ErrNotExist))
 	if tag == "" {
 		return nil
 	}
 	base := "https://github.com/" + a.SelfHealRepo + "/releases/download/" + tag + "/"
-	asset := "xc_node-linux-" + a.SelfHealArch
+	asset := "xc_node-linux-" + releaseArch(a.SelfHealArch)
 	sha, err := expectedSHA(ctx, http.DefaultClient, base+"SHA256SUMS", asset)
 	if err != nil {
 		return err
 	}
-	// Download once; the merged binary runs as both tools by its name.
 	tmp := filepath.Join(filepath.Dir(a.node.binary), ".xc_node.dl")
+	defer func() { result = joinIOErrors(result, removeRuntimeFile(tmp)) }()
 	if err := fetchAsset(ctx, http.DefaultClient, base, asset, sha, tmp); err != nil {
-		return err
+		return runtimeError("download self-heal binary", err)
 	}
-	defer os.Remove(tmp)
-	reach, ok := probeBinary(ctx, tmp)
-	if !ok {
-		return fmt.Errorf("clusteragent: self-heal: %s does not run on this node", tag)
-	}
-	self, err := os.Executable()
+	reach, err := probeBinary(ctx, tmp)
 	if err != nil {
-		return err
+		return fmt.Errorf("clusteragent: self-heal release %s: %w", tag, err)
 	}
-	fdir := filepath.Dir(a.node.binary) + "/"
-	fnew := fdir + ".xc_fanout.new"
+	self, err := selfHealExecutable()
+	if err != nil {
+		return runtimeError("locate running agent binary", err)
+	}
+	fdir := filepath.Dir(a.node.binary)
+	fnew := filepath.Join(fdir, ".xc_fanout.new")
+	defer func() { result = joinIOErrors(result, removeRuntimeFile(fnew)) }()
 	if err := linkOrCopy(tmp, fnew); err != nil {
-		return err
+		return runtimeError("stage self-heal fanout", err)
 	}
 	if err := installFanout(fdir, fnew); err != nil {
-		return err
+		return runtimeError("install self-heal fanout", err)
 	}
-	// Only a real upgrade re-stages the agent's own binary (run.sh trial). A
-	// missing-fanout-only heal leaves the current agent alone — run.sh respawns
-	// the fanout it just placed.
 	if !alsoAgent {
 		a.logf("cluster: self-heal: installed the missing fanout binary %s", tag)
 		return nil
 	}
-	anew := filepath.Dir(self) + "/.xc_agent.new"
+	anew := filepath.Join(filepath.Dir(self), ".xc_agent.new")
+	defer func() { result = joinIOErrors(result, removeRuntimeFile(anew)) }()
 	if err := linkOrCopy(tmp, anew); err != nil {
-		return err
+		return runtimeError("stage self-heal agent", err)
 	}
 	a.logf("cluster: self-heal: installing %s", tag)
-	return installAgentBinary(self, anew, reach)
+	return runtimeError("install self-heal agent", installAgentBinary(self, anew, reach))
 }
 
 // RunSelfHeal checks for a newer node binary on the self-heal cadence until ctx

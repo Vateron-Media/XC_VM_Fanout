@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -205,23 +204,23 @@ func TestProbeBinaryInvokesAgentVersion(t *testing.T) {
 	// The probe must call the binary as `agent version` (cmd/xc_node routes that
 	// to the agent, whose version prints the `features:` line); a bare `version`
 	// prints no features. The fake asserts the exact argv, so a wrong invocation
-	// exits non-zero (ok=false).
+	// exits non-zero (an error).
 	reachScript := "#!/bin/sh\n[ \"$1\" = agent ] && [ \"$2\" = version ] || exit 7\necho 0.15.7\necho 'features: reached'\n"
 	good := filepath.Join(dir, "good")
 	os.WriteFile(good, []byte(reachScript), 0o755)
-	reach, ok := probeBinary(context.Background(), good)
-	if !ok || !reach {
-		t.Fatalf("reach binary: ok=%v reach=%v, want true true (argv must be `agent version`)", ok, reach)
+	reach, err := probeBinary(context.Background(), good)
+	if err != nil || !reach {
+		t.Fatalf("reach binary: err=%v reach=%v (argv must be `agent version`)", err, reach)
 	}
 	noFeat := filepath.Join(dir, "nofeat")
 	os.WriteFile(noFeat, []byte("#!/bin/sh\n[ \"$1\" = agent ] && [ \"$2\" = version ] || exit 7\necho 0.15.7\n"), 0o755)
-	if r, ok := probeBinary(context.Background(), noFeat); !ok || r {
-		t.Fatalf("no-features binary: ok=%v reach=%v, want true false", ok, r)
+	if r, err := probeBinary(context.Background(), noFeat); err != nil || r {
+		t.Fatalf("no-features binary: err=%v reach=%v", err, r)
 	}
 	bad := filepath.Join(dir, "bad")
 	os.WriteFile(bad, []byte("#!/bin/sh\nexit 1\n"), 0o755)
-	if _, ok := probeBinary(context.Background(), bad); ok {
-		t.Fatal("a binary that does not run must give ok=false")
+	if _, err := probeBinary(context.Background(), bad); err == nil {
+		t.Fatal("a binary that does not run must return an error")
 	}
 }
 
@@ -251,12 +250,5 @@ func TestHealTargetMissingFanout(t *testing.T) {
 		if tag != c.wantTag || agent != c.wantAgent {
 			t.Errorf("%s: healTarget=%q/%v want %q/%v", c.name, tag, agent, c.wantTag, c.wantAgent)
 		}
-	}
-}
-
-func TestSelfHealFailsClosedWithoutSignedManifestTrust(t *testing.T) {
-	a := &Agent{SelfHealRepo: "owner/repo"}
-	if err := a.selfHeal(context.Background()); !errors.Is(err, errSignedSelfHealUnavailable) {
-		t.Fatalf("selfHeal error = %v", err)
 	}
 }

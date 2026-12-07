@@ -340,9 +340,11 @@ A monitor source selects it with `driver_id`, `driver_args`, and optional `drive
 Client executable paths and shell commands are rejected for structured drivers; an unknown ID is
 rejected before supervision starts. Changes to the allowlist take effect after a daemon restart.
 
-Agent/Fanout self-heal remains fail-closed until the XCSEC-5 signed-manifest format and the
-root-owned public-key path are available on the epic branch. A release-provided `SHA256SUMS` file
-alone is not accepted as authenticity proof.
+On a PHP-free serve-only node, the agent automatically updates Agent/Fanout from GitHub Releases
+over HTTPS using `-selfheal-repo` and `-selfheal-channel`. It verifies the asset against the
+release's `SHA256SUMS`, honours canary/pin settings and preserves the agent's trial/rollback.
+A missing fanout binary is restored even when no newer release exists. An empty `-selfheal-repo`
+disables the mechanism. Release publishers are trusted; a separate signed manifest is not required.
 
 ## Runtime limits
 
