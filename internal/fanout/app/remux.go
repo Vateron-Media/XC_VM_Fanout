@@ -115,7 +115,7 @@ func runRemux(args []string) int {
 	// points our stderr at <id>.errors, which is where an operator looks when a
 	// channel misbehaves, and an empty file there answers nothing.
 	notef := logf
-	infof, warnf := quiet, quiet
+	infof, warnf := quiet, logf
 	switch strings.ToLower(*loglevel) {
 	case "info", "verbose", "debug":
 		infof, warnf = logf, logf

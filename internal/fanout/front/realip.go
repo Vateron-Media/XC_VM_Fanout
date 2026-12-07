@@ -2,10 +2,13 @@ package front
 
 import (
 	"bufio"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"strings"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // TrustedProxies holds the CIDRs nginx trusts via set_real_ip_from (the
@@ -23,6 +26,9 @@ func LoadTrustedProxies(paths ...string) *TrustedProxies {
 	for _, p := range paths {
 		f, err := os.Open(p)
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				dlog.Errorf("front", "read trusted proxies path=%s: %v", p, err)
+			}
 			continue
 		}
 		sc := bufio.NewScanner(f)
@@ -36,7 +42,10 @@ func LoadTrustedProxies(paths ...string) *TrustedProxies {
 				t.add(fields[1])
 			}
 		}
-		f.Close()
+		if err := sc.Err(); err != nil {
+			dlog.Errorf("front", "scan trusted proxies path=%s: %v", p, err)
+		}
+		dlog.Close("front", p, f)
 	}
 	return t
 }

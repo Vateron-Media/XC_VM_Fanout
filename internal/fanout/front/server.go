@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // acmePrefix is certbot's http-01 challenge path; it must keep working through
@@ -224,6 +226,9 @@ func atoiPrefix(s string) int {
 // '=', key and value trimmed, blank/'='-less lines dropped, and the resulting
 // map is written as JSON to <streams>/<id>_.progress in one shot (matching
 // file_put_contents, so the streams cron never json_decodes a torn file).
+var marshalProgress = json.Marshal
+var writeProgress = os.WriteFile
+
 func (s *Server) serveProgress(w http.ResponseWriter, r *http.Request) {
 	if s.streams == "" {
 		s.proxyOrError(w, r)
@@ -252,13 +257,17 @@ func (s *Server) serveProgress(w http.ResponseWriter, r *http.Request) {
 		}
 		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
-	b, err := json.Marshal(out)
+	b, err := marshalProgress(out)
 	if err != nil {
-		http.NotFound(w, r)
+		dlog.Errorf("front", "encode progress stream=%d: %v", atoiPrefix(sid), err)
+		http.Error(w, "progress encoding failed", http.StatusInternalServerError)
 		return
 	}
 	path := filepath.Join(s.streams, strconv.Itoa(atoiPrefix(sid))+"_.progress")
-	_ = os.WriteFile(path, b, 0o644)
+	if err := writeProgress(path, b, 0o644); err != nil {
+		dlog.Errorf("front", "write progress stream=%d path=%s: %v", atoiPrefix(sid), path, err)
+		http.Error(w, "progress write failed", http.StatusInternalServerError)
+	}
 }
 
 // serveImages serves a file under /images/ from the image store, matching
@@ -366,7 +375,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		n := strconv.FormatInt(s.reqCount.Load(), 10)
-		_, _ = io.WriteString(w, "Active connections: 1 \nserver accepts handled requests\n "+n+" "+n+" "+n+" \nReading: 0 Writing: 1 Waiting: 0 \n")
+		if _, err := io.WriteString(w, "Active connections: 1 \nserver accepts handled requests\n "+n+" "+n+" "+n+" \nReading: 0 Writing: 1 Waiting: 0 \n"); err != nil {
+			dlog.WriteError("front", "status response", err)
+		}
 		return
 	}
 	// /xfile is a public, owner-side cross-node file read. With an agent socket

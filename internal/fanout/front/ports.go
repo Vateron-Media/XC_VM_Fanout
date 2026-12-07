@@ -2,12 +2,15 @@ package front
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // listenRe captures the argument list of an nginx `listen …;` directive (one
@@ -63,12 +66,23 @@ func parseListenPort(field string) (int, error) {
 // then re-reads them every poll interval and calls apply again whenever the
 // parsed set changes. A read or parse that yields no ports is dropped (the last
 // good set stands). The returned stop cancels the watcher.
+func loadListenSet(httpPath, httpsPath string) ([]ListenSpec, error) {
+	h, err := os.ReadFile(httpPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read HTTP listen config %s: %w", httpPath, err)
+	}
+	s, err := os.ReadFile(httpsPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read HTTPS listen config %s: %w", httpsPath, err)
+	}
+	return ParseListenSet(string(h), string(s))
+}
+
 func WatchPorts(httpPath, httpsPath string, poll time.Duration, apply func([]ListenSpec)) (stop func()) {
 	read := func() ([]ListenSpec, bool) {
-		h, _ := os.ReadFile(httpPath)
-		s, _ := os.ReadFile(httpsPath)
-		specs, err := ParseListenSet(string(h), string(s))
+		specs, err := loadListenSet(httpPath, httpsPath)
 		if err != nil {
+			dlog.Errorf("front", "reload listen set HTTP=%s HTTPS=%s: %v", httpPath, httpsPath, err)
 			return nil, false
 		}
 		return specs, true

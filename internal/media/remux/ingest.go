@@ -7,6 +7,7 @@ package remux
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -70,7 +71,7 @@ func (w *ingestWriter) run(ctx context.Context) {
 	)
 	defer func() {
 		if conn != nil {
-			_ = conn.Close()
+			w.closeConnection(conn)
 		}
 	}()
 	for {
@@ -104,7 +105,7 @@ func (w *ingestWriter) run(ctx context.Context) {
 		case b := <-w.queue:
 			if err := w.write(ctx, conn, b); err != nil {
 				w.logf("ingest %s write: %v; reconnecting", w.path, err)
-				_ = conn.Close()
+				w.closeConnection(conn)
 				conn = nil
 				// Whatever is queued was produced before the break and is stale
 				// by the time a connection exists again.
@@ -131,7 +132,9 @@ func (w *ingestWriter) run(ctx context.Context) {
 func (w *ingestWriter) write(ctx context.Context, conn net.Conn, b []byte) error {
 	giveUp := time.Now().Add(ingestStall)
 	for {
-		_ = conn.SetWriteDeadline(time.Now().Add(ingestWriteTimeout))
+		if err := conn.SetWriteDeadline(time.Now().Add(ingestWriteTimeout)); err != nil {
+			return fmt.Errorf("set ingest write deadline: %w", err)
+		}
 		n, err := conn.Write(b)
 		b = b[n:]
 		if err == nil {
@@ -154,6 +157,12 @@ func (w *ingestWriter) write(ctx context.Context, conn net.Conn, b []byte) error
 		if time.Now().After(giveUp) {
 			return err
 		}
+	}
+}
+
+func (w *ingestWriter) closeConnection(conn net.Conn) {
+	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		w.logf("ingest %s close: %v", w.path, err)
 	}
 }
 

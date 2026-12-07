@@ -10,7 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
+
+var openDriverConfig = os.Open
 
 const maxDriverConfigBytes = 64 << 10
 const maxDrivers = 64
@@ -32,14 +36,14 @@ func loadDriverConfig(path string, owner uint32) (map[string]string, error) {
 	if path == "" {
 		return out, nil
 	}
-	f, err := os.Open(path)
+	f, err := openDriverConfig(path)
 	if os.IsNotExist(err) {
 		return out, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer dlog.Close("supervisor", path, f)
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err

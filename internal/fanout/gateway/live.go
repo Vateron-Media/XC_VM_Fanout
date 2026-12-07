@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/server"
 )
 
@@ -148,7 +150,11 @@ func JudgeLive(p *Policy, token, clientIP, rawUA string, now int64, env LiveEnv)
 		// expiring, shows nothing. Every case is a Deny here (nothing to play on).
 		// A bare legacy video_path names no option: only is_restreamer applies.
 		var ui map[string]json.RawMessage
-		_ = json.Unmarshal(t["user_info"], &ui)
+		if raw := t["user_info"]; len(raw) > 0 {
+			if err := json.Unmarshal(raw, &ui); err != nil {
+				return php("token")
+			}
+		}
 		name, _ := jsonString(t["off_air"])
 		if _, named := offAirFiles[name]; phpTruthy(ui["is_restreamer"]) || (named && !p.OffAir.Show[name]) {
 			return verdict(Deny, "off-air-disabled"), nil
@@ -688,26 +694,40 @@ func parseTimeshiftStart(start string, loc *time.Location) (int64, bool) {
 		n, err := strconv.ParseInt(start, 10, 64)
 		return n, err == nil
 	}
-	atoi := func(s string) int { n, _ := strconv.Atoi(s); return n }
-	var year, month, day, hour, min int
+	return parseTimeshiftDate(start, loc)
+}
+
+func parseTimeshiftDate(start string, loc *time.Location) (int64, bool) {
+	var fields []string
 	if strings.Count(start, "-") == 1 {
 		// YYYYMMDD-HH: PHP reads year/month/day by substring, the hour after the dash.
 		d := strings.SplitN(start, "-", 2)
 		if len(d[0]) != 8 {
 			return 0, false
 		}
-		year, month, day, hour = atoi(d[0][0:4]), atoi(d[0][4:6]), atoi(d[0][6:8]), atoi(d[1])
+		fields = []string{d[0][0:4], d[0][4:6], d[0][6:8], d[1], "0"}
 	} else {
 		// YYYY-MM-DD:HH-MM(:SS|-SS)?: PHP's explode(':') then explode('-'), first two of each.
 		c := strings.Split(start, ":")
+		if len(c) < 2 {
+			return 0, false
+		}
 		dmy := strings.Split(c[0], "-")
 		hm := strings.Split(c[1], "-")
 		if len(dmy) != 3 || len(hm) < 2 {
 			return 0, false
 		}
-		year, month, day, hour, min = atoi(dmy[0]), atoi(dmy[1]), atoi(dmy[2]), atoi(hm[0]), atoi(hm[1])
+		fields = []string{dmy[0], dmy[1], dmy[2], hm[0], hm[1]}
 	}
-	return time.Date(year, time.Month(month), day, hour, min, 0, 0, loc).Unix(), true
+	var values [5]int
+	for i, field := range fields {
+		n, err := strconv.Atoi(field)
+		if err != nil {
+			return 0, false
+		}
+		values[i] = n
+	}
+	return time.Date(values[0], time.Month(values[1]), values[2], values[3], values[4], 0, 0, loc).Unix(), true
 }
 
 // gmdateMinute is timeshift.php's gmdate('Y-m-d:H-i') (UTC): the archive minute file's name.
@@ -780,7 +800,8 @@ func JudgeTimeshift(p *Policy, token, clientIP, rawUA string, now int64, env Liv
 	start, _ := phpString(t["start"])
 	var ts int64
 	if isAllDigits(start) {
-		if ts, _ = strconv.ParseInt(start, 10, 64); ts <= 0 {
+		var err error
+		if ts, err = strconv.ParseInt(start, 10, 64); err != nil || ts <= 0 {
 			return php("timestamp")
 		}
 	} else {
@@ -992,6 +1013,8 @@ func newHLSRecord(p *Policy, t, ch, ui map[string]json.RawMessage, r *Refresh, c
 // it differs from the record key and names in mint). "" or why PHP creates the
 // connection ("expired": its TOKEN_EXPIRED, past the token's start plus
 // create_expiration on MAIN's clock).
+var marshalRecordString = json.Marshal
+
 func newLiveRecord(p *Policy, t, ch, ui map[string]json.RawMessage, r *Refresh, clientIP string, now int64, container string, pid json.RawMessage, reserved string, createExp int64) (map[string]json.RawMessage, string) {
 	set := func(m map[string]json.RawMessage, k string) bool { v, ok := m[k]; return ok && !isNull(v) }
 	raw := func(v json.RawMessage) json.RawMessage {
@@ -1000,7 +1023,15 @@ func newLiveRecord(p *Policy, t, ch, ui map[string]json.RawMessage, r *Refresh, 
 		}
 		return v
 	}
-	str := func(s string) json.RawMessage { b, _ := json.Marshal(s); return b }
+	var encodeErr error
+	str := func(s string) json.RawMessage {
+		b, err := marshalRecordString(s)
+		if err != nil {
+			encodeErr = err
+			dlog.Errorf("gateway", "encode viewer record stream=%d: %v", r.Stream, err)
+		}
+		return b
+	}
 	start, ok := jsonInt(t["activity_start"])
 	if !ok {
 		return nil, "token"
@@ -1065,6 +1096,9 @@ func newLiveRecord(p *Policy, t, ch, ui map[string]json.RawMessage, r *Refresh, 
 				rec["mint"] = str(reserved + "." + strconv.FormatInt(iat, 10) + "." + proof)
 			}
 		}
+	}
+	if encodeErr != nil {
+		return nil, "encoding"
 	}
 	return rec, ""
 }
@@ -1212,7 +1246,10 @@ func isStreamAlive(pid int64, stream int) bool {
 	if pid <= 1 {
 		return false
 	}
-	base := "/proc/" + strconv.FormatInt(pid, 10)
+	return streamProcessAlive("/proc/"+strconv.FormatInt(pid, 10), stream)
+}
+
+func streamProcessAlive(base string, stream int) bool {
 	if fi, err := os.Lstat(base + "/exe"); err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		return false
 	}
@@ -1230,7 +1267,11 @@ func phpIntval(b []byte) int64 {
 	for n < len(s) && s[n] >= '0' && s[n] <= '9' {
 		n++
 	}
-	v, _ := strconv.ParseInt(s[:n], 10, 64)
+	v, err := strconv.ParseInt(s[:n], 10, 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0 // No numeric prefix: PHP's intval default.
+	}
+	// ParseInt's saturated result on ErrRange matches PHP's integer overflow.
 	return v
 }
 

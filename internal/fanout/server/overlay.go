@@ -7,6 +7,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"io"
 	"math/rand"
 	"os/exec"
 	"strconv"
@@ -447,79 +448,8 @@ func (m *Manager) overlayTSWindow(st *Stream, cur tsjoin.Cursor, write func([]by
 	feedDone := make(chan struct{})
 	endCur := cur
 	go func() {
-		// Rewind to the START of the viewer's own block and read forward from
-		// there. The ring is cut at random-access points, so a block start is a
-		// decoder entry point, and everything after it is one unbroken run of the
-		// stream — which is the whole contract of this window.
-		//
-		// It used to seed ffmpeg with a live Snapshot(0) and then follow cur. But
-		// cur is ALWAYS behind the live edge here: serveLive looks for a queued
-		// signal only at the top of its loop, which it reaches right after a wake
-		// (a Publish has appended bytes since the cursor was set) or while the
-		// viewer is still taking its join history. So the snapshot and the follow
-		// were two different places in the stream spliced together. A viewer parked
-		// at the edge had the newest block encoded twice; one further back got the
-		// live GOP and then mid-GOP bytes from seconds earlier, referencing
-		// pictures the decoder never had. Either way the banner window opened on
-		// macroblock garbage — and on a long GOP that is the whole window.
-		c := tsjoin.Cursor{GOP: cur.GOP}
-		rewound := c != cur
-		// endCur is read by the caller only after feedDone closes, so this write
-		// is safely published; stdin.Close (registered later, so it runs first on
-		// return) lets ffmpeg drain and finish its output. The resume point never
-		// goes backwards: the replayed head of the block was already sent raw, so
-		// the caller must carry on from cur even if the feed never got that far.
-		defer func() { endCur = laterCursor(cur, c); close(feedDone) }()
-		defer stdin.Close()
-		head, _ := st.Hub.Join(0) // latest PAT/PMT, so ffmpeg can find the program
-		if _, err := stdin.Write(head); err != nil {
-			return
-		}
-		deadline := time.After(overlayTSDuration)
-		for {
-			select {
-			case <-deadline:
-				return
-			case <-stopFeed:
-				return
-			default:
-			}
-			b, next, atEnd, wake, behind, ended := st.Hub.Follow(c, runMax)
-			if behind && rewound {
-				// The block's head was pruned between the viewer's last read and
-				// now, but cur itself can still be live (a ring shorter than one
-				// GOP — see ReadFrom). Feed from there rather than let an admin
-				// message cost the viewer its session.
-				b.Release()
-				c, rewound = cur, false
-				continue
-			}
-			rewound = false
-			if behind || ended {
-				b.Release()
-				return
-			}
-			var werr error
-			for _, p := range b.Parts {
-				if _, werr = stdin.Write(p); werr != nil {
-					break
-				}
-			}
-			b.Release()
-			if werr != nil {
-				return
-			}
-			c = next
-			if atEnd {
-				select {
-				case <-wake:
-				case <-deadline:
-					return
-				case <-stopFeed:
-					return
-				}
-			}
-		}
+		defer close(feedDone)
+		endCur = feedOverlayWindow(st, cur, runMax, stdin, stopFeed)
 	}()
 
 	ok := true
@@ -534,6 +464,7 @@ func (m *Manager) overlayTSWindow(st *Stream, cur tsjoin.Cursor, write func([]by
 		if n > 0 {
 			produced += int64(n)
 			if werr := write(buf[:n]); werr != nil {
+				dlog.WriteError("overlay", "live stream="+st.id, werr)
 				ok = false
 				// Kill ffmpeg before joining the feed. Nobody drains its stdout
 				// from here on, so it fills that pipe, blocks, and stops reading
@@ -581,4 +512,83 @@ func (m *Manager) overlayTSWindow(st *Stream, cur tsjoin.Cursor, write func([]by
 		return cur, ok
 	}
 	return endCur, ok
+}
+
+// feedOverlayWindow feeds one continuous ring run to the encoder and closes
+// its input before returning the raw stream resume cursor.
+func feedOverlayWindow(st *Stream, cur tsjoin.Cursor, runMax int, stdin io.WriteCloser, stopFeed <-chan struct{}) (endCur tsjoin.Cursor) {
+	// Rewind to the START of the viewer's own block and read forward from
+	// there. The ring is cut at random-access points, so a block start is a
+	// decoder entry point, and everything after it is one unbroken run of the
+	// stream — which is the whole contract of this window.
+	//
+	// It used to seed ffmpeg with a live Snapshot(0) and then follow cur. But
+	// cur is ALWAYS behind the live edge here: serveLive looks for a queued
+	// signal only at the top of its loop, which it reaches right after a wake
+	// (a Publish has appended bytes since the cursor was set) or while the
+	// viewer is still taking its join history. So the snapshot and the follow
+	// were two different places in the stream spliced together. A viewer parked
+	// at the edge had the newest block encoded twice; one further back got the
+	// live GOP and then mid-GOP bytes from seconds earlier, referencing
+	// pictures the decoder never had. Either way the banner window opened on
+	// macroblock garbage — and on a long GOP that is the whole window.
+	c := tsjoin.Cursor{GOP: cur.GOP}
+	rewound := c != cur
+	// The caller joins the feed before using its cursor. stdin.Close runs first
+	// on return so ffmpeg can drain and finish its output. The resume point never
+	// goes backwards: the replayed head of the block was already sent raw, so
+	// the caller must carry on from cur even if the feed never got that far.
+	defer func() { endCur = laterCursor(cur, c) }()
+	defer dlog.Close("overlay", st.id, stdin)
+	head, _ := st.Hub.Join(0) // latest PAT/PMT, so ffmpeg can find the program
+	if _, err := stdin.Write(head); err != nil {
+		dlog.Errorf("overlay", "id=%s write encoder header: %v", st.id, err)
+		return
+	}
+	deadline := time.After(overlayTSDuration)
+	for {
+		select {
+		case <-deadline:
+			return
+		case <-stopFeed:
+			return
+		default:
+		}
+		b, next, atEnd, wake, behind, ended := st.Hub.Follow(c, runMax)
+		if behind && rewound {
+			// The block's head was pruned between the viewer's last read and
+			// now, but cur itself can still be live (a ring shorter than one
+			// GOP — see ReadFrom). Feed from there rather than let an admin
+			// message cost the viewer its session.
+			b.Release()
+			c, rewound = cur, false
+			continue
+		}
+		rewound = false
+		if behind || ended {
+			b.Release()
+			return
+		}
+		var werr error
+		for _, p := range b.Parts {
+			if _, werr = stdin.Write(p); werr != nil {
+				break
+			}
+		}
+		b.Release()
+		if werr != nil {
+			dlog.Errorf("overlay", "id=%s write encoder feed: %v", st.id, werr)
+			return
+		}
+		c = next
+		if atEnd {
+			select {
+			case <-wake:
+			case <-deadline:
+				return
+			case <-stopFeed:
+				return
+			}
+		}
+	}
 }

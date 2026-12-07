@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -163,7 +164,7 @@ func (m *Manager) readManifest(name string, now time.Time) (*fileManifest, int) 
 	}
 	path := filepath.Join(m.filesDir, name+".json")
 	raw, err := os.ReadFile(path)
-	_ = os.Remove(path) // used once, whatever it holds
+	dlog.Remove("files", path) // used once, whatever it holds
 	if err != nil {
 		return nil, http.StatusNotFound
 	}
@@ -188,6 +189,8 @@ func (m *Manager) readManifest(name string, now time.Time) (*fileManifest, int) 
 	return &mf, 0
 }
 
+var openManifestPart = func(root, rel string) (fs.File, error) { return os.DirFS(root).Open(rel) }
+
 // openParts opens the manifest's parts as one seekable body, and its newest
 // modification time. Every file must be a regular file holding its span.
 func openParts(parts []filePart) (*partsReader, time.Time, []*os.File, error) {
@@ -197,14 +200,14 @@ func openParts(parts []filePart) (*partsReader, time.Time, []*os.File, error) {
 	for _, p := range parts {
 		// Through the root it lies under (readManifest): os.DirFS refuses a
 		// name that is not fs.ValidPath, so nothing outside it opens.
-		ff, err := os.DirFS(p.root).Open(p.rel)
+		ff, err := openManifestPart(p.root, p.rel)
 		if err != nil {
 			closeAll(files)
 			return nil, mod, nil, err
 		}
 		f, ok := ff.(*os.File)
 		if !ok {
-			_ = ff.Close()
+			dlog.Close("files", p.rel, ff)
 			closeAll(files)
 			return nil, mod, nil, os.ErrInvalid
 		}
@@ -229,7 +232,7 @@ func openParts(parts []filePart) (*partsReader, time.Time, []*os.File, error) {
 
 func closeAll(files []*os.File) {
 	for _, f := range files {
-		_ = f.Close()
+		dlog.Close("files", f.Name(), f)
 	}
 }
 
@@ -291,7 +294,7 @@ func (m *Manager) HandOverFile(w http.ResponseWriter, r *http.Request, id, uuid 
 // viewer counted under uuid as a live one, its range honoured, the panel's
 // throttle, write deadline and kill channel applied between chunks.
 func (m *Manager) serveManifest(w http.ResponseWriter, r *http.Request, id, uuid string, mf *fileManifest) {
-	fw := &fileWriter{ResponseWriter: w, rc: http.NewResponseController(w), m: m, limitPerc: mf.LimitPerc, rate: mf.Rate, done: r.Context().Done()}
+	fw := &fileWriter{ResponseWriter: w, rc: http.NewResponseController(w), m: m, resource: "stream=" + id, limitPerc: mf.LimitPerc, rate: mf.Rate, done: r.Context().Done()}
 	if uuid != "" {
 		st, cs := m.fileStream(id, uuid)
 		defer m.releaseFileStream(id, st)
@@ -340,7 +343,7 @@ func (m *Manager) ServeFilePart(w http.ResponseWriter, r *http.Request, path str
 	defer closeAll(files)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
-	fw := &fileWriter{ResponseWriter: w, rc: http.NewResponseController(w), m: m, done: r.Context().Done()}
+	fw := &fileWriter{ResponseWriter: w, rc: http.NewResponseController(w), m: m, resource: path, done: r.Context().Done()}
 	http.ServeContent(fw, r, "", mod, body)
 }
 
@@ -371,6 +374,7 @@ func (m *Manager) Fed(id string) bool {
 func serveSource(fw *fileWriter, r *http.Request, src string) {
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, src, nil)
 	if err != nil {
+		dlog.Errorf("files", "create source request %s: %v", fw.resource, err)
 		http.Error(fw, "bad source", http.StatusBadGateway)
 		return
 	}
@@ -380,10 +384,13 @@ func serveSource(fw *fileWriter, r *http.Request, src string) {
 	}
 	resp, err := fileSourceClient.Do(req)
 	if err != nil {
+		if r.Context().Err() == nil {
+			dlog.Errorf("files", "fetch source %s: %v", fw.resource, err)
+		}
 		http.Error(fw, "source unreachable", http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
+	defer dlog.Close("files", fw.resource, resp.Body)
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
 	default:
@@ -396,7 +403,12 @@ func serveSource(fw *fileWriter, r *http.Request, src string) {
 		}
 	}
 	fw.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(fw, resp.Body)
+	if _, err := io.Copy(fw, resp.Body); err != nil {
+		if r.Context().Err() == nil && !errors.Is(err, errFileKilled) && !errors.Is(err, net.ErrClosed) {
+			dlog.WriteError("files", "upstream response "+fw.resource, err)
+		}
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // fileWriter carries one file response: written in chunks, each under the
@@ -406,6 +418,7 @@ type fileWriter struct {
 	http.ResponseWriter
 	rc        *http.ResponseController
 	m         *Manager
+	resource  string
 	cs        *connStat
 	kill      <-chan struct{} // nil without a uuid: never ready
 	done      <-chan struct{}
@@ -441,7 +454,9 @@ func (fw *fileWriter) Write(b []byte) (int, error) {
 				return total, err
 			}
 		}
-		_ = fw.rc.SetWriteDeadline(time.Now().Add(time.Duration(fw.m.writeTimeout.Load())))
+		if err := fw.rc.SetWriteDeadline(time.Now().Add(time.Duration(fw.m.writeTimeout.Load()))); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return total, fmt.Errorf("file write deadline: %w", err)
+		}
 		k, err := fw.ResponseWriter.Write(b[:n])
 		total += k
 		fw.written += int64(k)
@@ -527,14 +542,16 @@ func (p *partsReader) Seek(off int64, whence int) (int64, error) {
 	return off, nil
 }
 
+var manifestSweepEvery = time.Minute
+
 // SweepManifests removes manifests nothing read within manifestTTL (a request
 // nginx never forwarded), every minute until ctx ends.
 func (m *Manager) SweepManifests(done <-chan struct{}) {
 	if m.filesDir == "" {
 		return
 	}
-	go func() {
-		t := time.NewTicker(time.Minute)
+	go func(every time.Duration) {
+		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
 			select {
@@ -544,7 +561,7 @@ func (m *Manager) SweepManifests(done <-chan struct{}) {
 				m.sweepManifests(time.Now())
 			}
 		}
-	}()
+	}(manifestSweepEvery)
 }
 
 func (m *Manager) sweepManifests(now time.Time) {
@@ -557,7 +574,7 @@ func (m *Manager) sweepManifests(now time.Time) {
 			continue
 		}
 		if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > manifestTTL {
-			_ = os.Remove(filepath.Join(m.filesDir, e.Name()))
+			dlog.Remove("files", filepath.Join(m.filesDir, e.Name()))
 		}
 	}
 }

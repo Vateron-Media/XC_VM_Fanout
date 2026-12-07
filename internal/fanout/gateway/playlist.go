@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // rawurlencode is PHP's: every byte but A-Z a-z 0-9 - _ . ~ as %XX (upper case).
@@ -45,7 +48,11 @@ func mintOwn(p *Policy, data string, nonces io.Reader) (string, error) {
 		return "", errors.New("no key to mint with")
 	}
 	if p.RawKeys.AcceptLegacyCBC {
-		return EncryptLegacy([]byte(data), p.Keys.Shared[0].Value, ctx), nil
+		token := EncryptLegacy([]byte(data), p.Keys.Shared[0].Value, ctx)
+		if token == "" {
+			return "", errors.New("encrypt legacy viewer token")
+		}
+		return token, nil
 	}
 	return sealRandom([]byte(data), p.Keys.Shared[0].Value, ctx, nonces)
 }
@@ -93,7 +100,10 @@ func Tokenize(p *Policy, r *Refresh, clientIP string, now time.Time) (string, er
 		return "", mintErr
 	}
 	if m := mediaSeqRe.FindStringSubmatchIndex(out); m != nil {
-		daemon, _ := strconv.ParseInt(out[m[2]:m[3]], 10, 64)
+		daemon, err := strconv.ParseInt(out[m[2]:m[3]], 10, 64)
+		if err != nil {
+			return "", fmt.Errorf("read HLS sequence stream=%d: %w", r.Stream, err)
+		}
 		target := int64(hlsSEG)
 		if t := targetDurRe.FindStringSubmatch(out); t != nil {
 			if v, err := strconv.ParseInt(t[1], 10, 64); err == nil {
@@ -104,15 +114,18 @@ func Tokenize(p *Policy, r *Refresh, clientIP string, now time.Time) (string, er
 		out = out[:m[0]] + "#EXT-X-MEDIA-SEQUENCE:" + strconv.FormatInt(seq, 10) + out[m[1]:]
 	}
 	if p.EncryptHLS {
-		if iv, err := os.ReadFile(p.Paths.Streams + strconv.Itoa(r.Stream) + "_.iv"); err == nil {
-			tok, err := mintOwn(p, clientIP+"/"+strconv.Itoa(r.Stream), nonces)
-			if err != nil {
-				return "", err
-			}
-			line := `#EXT-X-KEY:METHOD=AES-128,URI="/key/` + tok + `",IV=0x` + hex.EncodeToString(iv) + "\n"
-			if loc := extm3uLineRe.FindStringIndex(out); loc != nil {
-				out = out[:loc[1]] + line + out[loc[1]:]
-			}
+		ivPath := p.Paths.Streams + strconv.Itoa(r.Stream) + "_.iv"
+		iv, err := os.ReadFile(ivPath)
+		if err != nil {
+			return "", fmt.Errorf("read HLS IV stream=%d path=%s: %w", r.Stream, ivPath, err)
+		}
+		tok, err := mintOwn(p, clientIP+"/"+strconv.Itoa(r.Stream), nonces)
+		if err != nil {
+			return "", err
+		}
+		line := `#EXT-X-KEY:METHOD=AES-128,URI="/key/` + tok + `",IV=0x` + hex.EncodeToString(iv) + "\n"
+		if loc := extm3uLineRe.FindStringIndex(out); loc != nil {
+			out = out[:loc[1]] + line + out[loc[1]:]
 		}
 	}
 	return out, nil
@@ -193,31 +206,58 @@ func reconcile(daemon, floor int64, st *seqState, now *int64, target int64) (int
 // liveSequence is HlsSequence::liveSequence: the state file read, re-anchored
 // and written back under the same flock PHP takes; any I/O failure degrades to
 // max(daemon, floor), as PHP's does.
+var openSequence = os.OpenFile
+var flockSequence = syscall.Flock
+var marshalSequence = json.Marshal
+var writeSequence = (*os.File).WriteAt
+
 func liveSequence(dir string, stream int, daemon, target int64, now time.Time) int64 {
 	unix := now.Unix()
 	floor := unix / hlsSEG
 	if dir == "" {
 		return max(daemon, floor)
 	}
-	f, err := os.OpenFile(dir+"hlsseq_"+strconv.Itoa(stream), os.O_RDWR|os.O_CREATE, 0o644)
-	if err != nil {
+	path := dir + "hlsseq_" + strconv.Itoa(stream)
+	fail := func(operation string, err error) int64 {
+		dlog.Errorf("gateway", "%s HLS sequence stream=%d path=%s: %v", operation, stream, path, err)
 		return max(daemon, floor)
 	}
-	defer f.Close()
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck
-	raw, _ := io.ReadAll(f)
+	f, err := openSequence(path, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return fail("open", err)
+	}
+	defer dlog.Close("gateway", path, f)
+	if err := flockSequence(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fail("lock", err)
+	}
+	defer func() {
+		if err := flockSequence(int(f.Fd()), syscall.LOCK_UN); err != nil {
+			fail("unlock", err)
+		}
+	}()
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return fail("read", err)
+	}
 	var st *seqState
 	if len(raw) > 0 {
 		var s seqState
-		if json.Unmarshal(raw, &s) == nil {
+		if err := json.Unmarshal(raw, &s); err == nil {
 			st = &s
+		} else {
+			fail("decode", err)
 		}
 	}
 	seq, next := reconcile(daemon, floor, st, &unix, target)
-	b, _ := json.Marshal(next)
-	if err := f.Truncate(0); err == nil {
-		_, _ = f.WriteAt(b, 0)
+	b, err := marshalSequence(next)
+	if err != nil {
+		return fail("encode", err)
+	}
+	if err := f.Truncate(0); err != nil {
+		return fail("truncate", err)
+	}
+	if _, err := writeSequence(f, b, 0); err != nil {
+		return fail("write", err)
 	}
 	return seq
 }

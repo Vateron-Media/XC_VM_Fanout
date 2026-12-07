@@ -34,10 +34,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/media/source"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/media/ts/pes"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/media/ts/segment"
@@ -75,7 +78,9 @@ type Config struct {
 
 // Run reads the source and produces both outputs until ctx is cancelled (nil)
 // or the source fails (an error; ErrUnsupported when it can never work).
-func Run(ctx context.Context, cfg Config) error {
+var openRemuxSource = nativesrc.Open
+
+func Run(ctx context.Context, cfg Config) (result error) {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
@@ -97,12 +102,16 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer seg.Close()
 
-	src, err := nativesrc.Open(ctx, cfg.Input, cfg.Source)
+	src, err := openRemuxSource(ctx, cfg.Input, cfg.Source)
 	if err != nil {
 		return classify(ctx, err)
 	}
 	src = nativesrc.WrapIdleTimeout(src, nativesrc.IdleBound(src, cfg.IdleTimeout))
-	defer src.Close()
+	defer func() {
+		if err := src.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
+			result = errors.Join(result, fmt.Errorf("close native source: %w", err))
+		}
+	}()
 
 	var feed *ingestWriter
 	if cfg.IngestSock != "" {
@@ -161,13 +170,17 @@ func pump(ctx context.Context, src io.Reader, seg *tsseg.Segmenter, feed *ingest
 			if prog != nil {
 				if now := time.Now(); now.Sub(lastRep) >= time.Second {
 					lastRep = now
-					prog.report(seg.Stats(), false)
+					if err := prog.report(seg.Stats(), false); err != nil {
+						dlog.Errorf("remux", "progress report: %v", err)
+					}
 				}
 			}
 		}
 		if rerr != nil {
 			if prog != nil {
-				prog.report(seg.Stats(), true)
+				if err := prog.report(seg.Stats(), true); err != nil {
+					dlog.Errorf("remux", "final progress report: %v", err)
+				}
 			}
 			if ctx.Err() != nil {
 				return nil

@@ -11,8 +11,10 @@ import (
 	"crypto/aes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -232,6 +234,8 @@ func startHLSPull(ctx context.Context, base *url.URL, opt Options, client *http.
 	return &hlsReader{PipeReader: pr, idle: hlsIdleBound(pl), cancel: cancel}, nil
 }
 
+var mergeRenditions = tsmerge.New
+
 // openSplit pulls a variant whose audio is in separate renditions and joins
 // them (internal/media/ts/merge): the variant's video-only segments and every
 // rendition of its audio group, each read as a live playlist of its own.
@@ -252,7 +256,7 @@ func openSplit(ctx context.Context, opt Options, client *http.Client, variant *h
 	var opened []io.ReadCloser
 	fail := func(err error) (io.ReadCloser, error) {
 		for _, rc := range opened {
-			rc.Close()
+			closeSourceLogged(rc, "close rejected HLS rendition")
 		}
 		return nil, err
 	}
@@ -274,7 +278,7 @@ func openSplit(ctx context.Context, opt Options, client *http.Client, variant *h
 		audio = append(audio, rc)
 		languages = append(languages, iso639(r.Language))
 	}
-	m, err := tsmerge.New(video, audio, languages)
+	m, err := mergeRenditions(video, audio, languages)
 	if err != nil {
 		return fail(fmt.Errorf("%w: %v", ErrFormat, err))
 	}
@@ -530,11 +534,19 @@ func (p *hlsPuller) pace() bool {
 	}
 }
 
+var closeHLSPipe = (*io.PipeWriter).CloseWithError
+
+func (p *hlsPuller) fail(cause error) {
+	if err := closeHLSPipe(p.pw, cause); err != nil {
+		dlog.Errorf("hls", "close output after upstream failure: %v", err)
+	}
+}
+
 func (p *hlsPuller) run(initial *hlsPlaylist) {
-	defer p.pw.Close()
+	defer closeSourceLogged(p.pw, "close HLS output pipe")
 	defer func() {
 		if recover() != nil {
-			p.pw.CloseWithError(fmt.Errorf("%w: HLS worker parser panic", ErrFormat))
+			p.fail(fmt.Errorf("%w: HLS worker parser panic", ErrFormat))
 		}
 	}()
 	// This client is ours alone and nothing can reach it once this goroutine
@@ -580,7 +592,7 @@ func (p *hlsPuller) run(initial *hlsPlaylist) {
 				if IsFormat(err) {
 					notTS++
 					if notTS >= maxHLSConsecutiveFails {
-						p.pw.CloseWithError(fmt.Errorf("hls pull: %d segment bodies running: %w", notTS, err))
+						p.fail(fmt.Errorf("hls pull: %d segment bodies running: %w", notTS, err))
 						return
 					}
 				} else {
@@ -588,7 +600,7 @@ func (p *hlsPuller) run(initial *hlsPlaylist) {
 				}
 				segFails++
 				if segFails >= maxHLSConsecutiveFails {
-					p.pw.CloseWithError(fmt.Errorf("hls pull: %d consecutive segment failures: %w", segFails, err))
+					p.fail(fmt.Errorf("hls pull: %d consecutive segment failures: %w", segFails, err))
 					return
 				}
 				// A segment that has been failing for maxSegmentStalls polls
@@ -641,7 +653,7 @@ func (p *hlsPuller) run(initial *hlsPlaylist) {
 		if err != nil {
 			manifestFails++
 			if manifestFails >= maxHLSConsecutiveFails {
-				p.pw.CloseWithError(fmt.Errorf("hls pull: manifest unreachable: %w", err))
+				p.fail(fmt.Errorf("hls pull: manifest unreachable: %w", err))
 				return
 			}
 			continue
@@ -655,7 +667,7 @@ func (p *hlsPuller) run(initial *hlsPlaylist) {
 			// dead channel that looked healthy from the outside.
 			manifestFails++
 			if manifestFails >= maxHLSConsecutiveFails {
-				p.pw.CloseWithError(fmt.Errorf("hls pull: manifest unparseable %d polls running: %w", manifestFails, perr))
+				p.fail(fmt.Errorf("hls pull: manifest unparseable %d polls running: %w", manifestFails, perr))
 				return
 			}
 			continue
@@ -666,7 +678,7 @@ func (p *hlsPuller) run(initial *hlsPlaylist) {
 		// through would put ciphertext or MP4 boxes on the wire, so end the pull
 		// with the same refusal a fresh open would give.
 		if err := servable(next); err != nil {
-			p.pw.CloseWithError(fmt.Errorf("hls pull: playlist changed: %w", err))
+			p.fail(fmt.Errorf("hls pull: playlist changed: %w", err))
 			return
 		}
 		p.resync(pl, next)
@@ -946,7 +958,7 @@ func retainSeenInWindow(seen map[string]bool, pl *hlsPlaylist) map[string]bool {
 	return next
 }
 
-func (p *hlsPuller) streamSegment(seg hlsSegment, seq int64) error {
+func (p *hlsPuller) streamSegment(seg hlsSegment, seq int64) (result error) {
 	u := seg.URI
 	req, err := http.NewRequestWithContext(p.ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -960,7 +972,14 @@ func (p *hlsPuller) streamSegment(seg hlsSegment, seq int64) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			if err := closeSource(resp.Body); err != nil {
+				result = errors.Join(result, fmt.Errorf("close HLS segment response: %w", err))
+			}
+		}
+	}()
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("segment %s: http %d", redactURL(u), resp.StatusCode)
 	}
@@ -999,6 +1018,12 @@ func (p *hlsPuller) streamSegment(seg hlsSegment, seq int64) error {
 	n, err := io.Copy(&p.segBuf, io.LimitReader(resp.Body, limit))
 	if err != nil {
 		return err
+	}
+	// Close before publishing buffered bytes: a failed close must not replay a
+	// segment that the pipe already delivered when the caller retries it.
+	closed = true
+	if err := closeSource(resp.Body); err != nil {
+		return fmt.Errorf("close HLS segment response: %w", err)
 	}
 	if n >= maxHLSSegmentBytes {
 		return fmt.Errorf("segment %s: exceeds %d-byte cap (runaway upstream)", redactURL(u), maxHLSSegmentBytes)
@@ -1207,7 +1232,7 @@ func (p *hlsPuller) keyFor(k *hlsKey) ([]byte, error) {
 // hlsFetch GETs a playlist URL and returns the body plus the URL that
 // was actually served (after redirects), needed to resolve relative
 // segment URIs.
-func hlsFetch(ctx context.Context, u *url.URL, opt Options, c *http.Client) ([]byte, *url.URL, error) {
+func hlsFetch(ctx context.Context, u *url.URL, opt Options, c *http.Client) (data []byte, finalURL *url.URL, result error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, nil, err
@@ -1217,7 +1242,13 @@ func hlsFetch(ctx context.Context, u *url.URL, opt Options, c *http.Client) ([]b
 	if err != nil {
 		return nil, nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := closeSource(resp.Body); err != nil {
+			data = nil
+			finalURL = nil
+			result = errors.Join(result, fmt.Errorf("close HLS playlist response: %w", err))
+		}
+	}()
 	if resp.StatusCode/100 != 2 {
 		return nil, nil, fmt.Errorf("playlist %s: http %d", redactURL(u), resp.StatusCode)
 	}
@@ -1557,7 +1588,11 @@ func parseHLSPlaylist(body []byte, base *url.URL) (*hlsPlaylist, error) {
 			if comma := strings.IndexByte(rest, ','); comma >= 0 {
 				rest = rest[:comma]
 			}
-			pendingDur, _ = strconv.ParseFloat(rest, 64)
+			var err error
+			pendingDur, err = strconv.ParseFloat(rest, 64)
+			if err != nil || math.IsNaN(pendingDur) || math.IsInf(pendingDur, 0) || pendingDur < 0 {
+				return nil, fmt.Errorf("%w: invalid EXTINF duration", ErrFormat)
+			}
 		case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
 			pl.IsMaster = true
 			attrs := splitAttrs(strings.TrimPrefix(line, "#EXT-X-STREAM-INF:"))
@@ -1680,7 +1715,10 @@ func resolveURI(base *url.URL, raw string) (*url.URL, error) {
 }
 
 func atoiSafe(s string) int {
-	n, _ := strconv.Atoi(strings.TrimSpace(s))
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return 0
+	}
 	return n
 }
 

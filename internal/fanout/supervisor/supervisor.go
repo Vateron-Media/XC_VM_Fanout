@@ -323,7 +323,10 @@ func New(launch Launcher, hasData func(id string, since time.Time) bool) *Superv
 		killPID:        killProcess,
 	}
 	if launch == nil {
-		exe, _ := os.Executable()
+		exe, err := supervisorExecutable()
+		if err != nil {
+			dlog.Errorf("monitor", "resolve native fanout executable: %v", err)
+		}
 		s.WithCommands("ffmpeg", exe)
 	}
 	return s
@@ -703,7 +706,7 @@ func (st *stream) run(ctx context.Context) {
 			} else {
 				st.advanceAfterFailure()
 			}
-			dlog.Logf("monitor", "id=%s start failed (%d): %v", st.id, consecutiveFails, err)
+			dlog.Errorf("monitor", "id=%s start failed (%d): %v", st.id, consecutiveFails, err)
 
 			pol := st.policy()
 			if pol.OnDemand && pol.OnDemandFailureExit {
@@ -1550,13 +1553,13 @@ func (st *stream) writePIDFile(pid int) {
 		return
 	}
 	if err := os.WriteFile(p, []byte(strconv.Itoa(pid)), 0o644); err != nil {
-		dlog.Logf("monitor", "id=%s could not write pid file %s: %v", st.id, p, err)
+		dlog.Errorf("monitor", "id=%s could not write pid file %s: %v", st.id, p, err)
 	}
 }
 
 func (st *stream) clearPIDFile() {
 	if p := st.spec_().PIDPath; p != "" {
-		_ = os.Remove(p)
+		dlog.Remove("monitor", p)
 	}
 }
 
@@ -1571,7 +1574,7 @@ func (st *stream) clearSegments() {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			dlog.Logf("monitor", "id=%s could not list segments in %s: %v", st.id, dir, err)
+			dlog.Errorf("monitor", "id=%s could not list segments in %s: %v", st.id, dir, err)
 		}
 		return
 	}
@@ -1581,7 +1584,7 @@ func (st *stream) clearSegments() {
 			continue
 		}
 		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			dlog.Logf("monitor", "id=%s could not remove old segment %s: %v", st.id, name, err)
+			dlog.Errorf("monitor", "id=%s could not remove old segment %s: %v", st.id, name, err)
 		}
 	}
 }
@@ -1596,6 +1599,10 @@ type logLine struct {
 	Time     int64  `json:"time"`
 }
 
+var openStreamLog = os.OpenFile
+var marshalStreamLog = json.Marshal
+var supervisorExecutable = os.Executable
+
 // emit appends an event to the panel's stream log. The format is the panel's:
 // one base64-encoded JSON object per line. Writing this file rather than a
 // database row is what lets the daemon report events at all, since the panel's
@@ -1608,8 +1615,12 @@ func (st *stream) emit(action, source string) {
 	if spec.LogPath == "" {
 		return
 	}
-	sid, _ := strconv.Atoi(st.id)
-	b, err := json.Marshal(logLine{
+	sid, err := strconv.Atoi(st.id)
+	if err != nil {
+		dlog.Errorf("monitor", "encode stream log invalid stream ID=%s: %v", st.id, err)
+		return
+	}
+	b, err := marshalStreamLog(logLine{
 		ServerID: spec.ServerID,
 		StreamID: sid,
 		Action:   action,
@@ -1617,19 +1628,20 @@ func (st *stream) emit(action, source string) {
 		Time:     st.sup.now().Unix(),
 	})
 	if err != nil {
+		dlog.Errorf("monitor", "id=%s encode stream log path=%s: %v", st.id, spec.LogPath, err)
 		return
 	}
-	f, err := os.OpenFile(spec.LogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := openStreamLog(spec.LogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
-		dlog.Logf("monitor", "id=%s could not open stream log %s: %v", st.id, spec.LogPath, err)
+		dlog.Errorf("monitor", "id=%s could not open stream log %s: %v", st.id, spec.LogPath, err)
 		return
 	}
-	defer f.Close()
+	defer dlog.Close("monitor", spec.LogPath, f)
 	if err := f.Chmod(0o600); err != nil {
-		dlog.Logf("monitor", "id=%s could not restrict stream log permissions: %v", st.id, err)
+		dlog.Errorf("monitor", "id=%s could not restrict stream log permissions: %v", st.id, err)
 		return
 	}
 	if _, err := f.WriteString(base64.StdEncoding.EncodeToString(b) + "\n"); err != nil {
-		dlog.Logf("monitor", "id=%s could not append to stream log: %v", st.id, err)
+		dlog.Errorf("monitor", "id=%s could not append to stream log: %v", st.id, err)
 	}
 }

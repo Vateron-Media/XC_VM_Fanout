@@ -45,12 +45,10 @@ func TestUnsupportedSwitchesToFallback(t *testing.T) {
 			native := h.nextProcess(t)
 			native.exit <- exitErr(code)
 
-			h.setData(true)
+			// Confirm only the fallback: the native process must exit during startup.
 			fb := h.nextProcess(t)
-			waitFor(t, "fallback running", func() bool {
-				st := h.sup.State("5")
-				return st.Running && st.PID == fb.Pid()
-			})
+			h.setData(true)
+			waitConfirmed(t, h, fb)
 
 			st := h.sup.State("5")
 			if !st.Fallback {
@@ -138,7 +136,7 @@ func TestUnsupportedMidStreamSwitches(t *testing.T) {
 				t.Fatal(err)
 			}
 			native := h.nextProcess(t)
-			waitFor(t, "native running", func() bool { return h.sup.State("5").Running })
+			waitConfirmed(t, h, native)
 			native.exit <- exitErr(code)
 
 			fb := h.nextProcess(t)

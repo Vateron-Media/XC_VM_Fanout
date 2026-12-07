@@ -10,6 +10,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // CertReloader serves the LB's TLS certificate from the files certbot writes
@@ -44,8 +46,12 @@ func (c *CertReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 		stale := fi.ModTime().After(c.modTime)
 		c.mu.RUnlock()
 		if stale {
-			_ = c.reload() // on failure, keep the last good cert
+			if err := c.reload(); err != nil {
+				dlog.Errorf("front", "reload TLS certificate path=%s: %v", c.certPath, err)
+			}
 		}
+	} else {
+		dlog.Errorf("front", "stat TLS certificate path=%s: %v", c.certPath, err)
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()

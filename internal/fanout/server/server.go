@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -374,6 +375,12 @@ func (s *Stream) connRates() map[string]int {
 	return out
 }
 
+var listenIngest = net.Listen
+var mkdirIngest = os.MkdirAll
+var removeIngest = os.Remove
+var chmodIngest = os.Chmod
+var statIngest = os.Stat
+
 // startIngestLocked puts the stream in push-fed mode: it listens on sockPath and
 // feeds each producer connection's mpegts bytes into the Stream. The producer
 // (the stream's ffmpeg `-f tee … unix:<sockPath>` output) connects; the daemon
@@ -386,14 +393,24 @@ func (s *Stream) startIngestLocked(sockPath string, chunk int) error {
 		return nil // already listening
 	}
 	if dir := filepath.Dir(sockPath); dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
+		if err := mkdirIngest(dir, 0o755); err != nil {
+			return fmt.Errorf("ingest stream=%s create directory %s: %w", s.id, dir, err)
+		}
 	}
-	_ = os.Remove(sockPath)
-	ln, err := net.Listen("unix", sockPath)
+	if err := removeIngest(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("ingest stream=%s remove stale socket %s: %w", s.id, sockPath, err)
+	}
+	ln, err := listenIngest("unix", sockPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("ingest stream=%s listen %s: %w", s.id, sockPath, err)
 	}
-	_ = os.Chmod(sockPath, 0o660)
+	if err := chmodIngest(sockPath, 0o660); err != nil {
+		return errors.Join(fmt.Errorf("ingest stream=%s chmod %s: %w", s.id, sockPath, err), ln.Close())
+	}
+	info, err := statIngest(sockPath)
+	if err != nil {
+		return errors.Join(fmt.Errorf("ingest stream=%s stat %s: %w", s.id, sockPath, err), ln.Close())
+	}
 	// Close() unlinks the socket path by name, which is not the same thing as
 	// unlinking the socket this listener made: a registration racing a teardown
 	// re-binds <id>.sock on a fresh Stream, and the doomed listener's Close then
@@ -407,7 +424,7 @@ func (s *Stream) startIngestLocked(sockPath string, chunk int) error {
 	}
 	s.ingestLn = ln
 	s.ingestSock = sockPath
-	s.ingestStat, _ = os.Stat(sockPath) // whose socket file this is; see stopIngestLocked
+	s.ingestStat = info // whose socket file this is; see stopIngestLocked
 	ch := s.chunk
 	s.ingestMu.Lock()
 	s.ingestGen++
@@ -417,17 +434,23 @@ func (s *Stream) startIngestLocked(sockPath string, chunk int) error {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
+				if !errors.Is(err, net.ErrClosed) {
+					dlog.Errorf("ingest", "id=%s accept socket=%s: %v", s.id, sockPath, err)
+				}
 				return // listener closed (stopIngestLocked)
 			}
 			if !s.addIngestConn(conn, gen) {
-				_ = conn.Close() // accepted just as the listener was stopped
+				dlog.Close("ingest", s.id, conn) // accepted just as the listener was stopped
 				continue
 			}
 			dlog.Logf("ingest", "id=%s producer connected on %s", s.id, sockPath)
 			go func(c net.Conn) {
 				defer s.removeIngestConn(c)
-				defer c.Close()
+				defer dlog.Close("ingest", s.id, c)
 				err := ingest.Copy(c, ch, s.Publish)
+				if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+					dlog.Errorf("ingest", "id=%s read producer socket=%s: %v", s.id, sockPath, err)
+				}
 				dlog.Logf("ingest", "id=%s producer disconnected: %v", s.id, err)
 			}(conn)
 		}
@@ -463,7 +486,7 @@ func (s *Stream) closeIngestConns() int {
 	s.ingestGen++ // whatever the old listener is still handing back is refused
 	n := len(s.ingestConns)
 	for c := range s.ingestConns {
-		_ = c.Close()
+		dlog.Close("ingest", s.id, c)
 	}
 	s.ingestConns = nil
 	s.ingestMu.Unlock()
@@ -478,7 +501,7 @@ func (s *Stream) closeIngestConns() int {
 // free. Caller holds s.mu.
 func (s *Stream) stopIngestLocked() {
 	if s.ingestLn != nil {
-		_ = s.ingestLn.Close()
+		dlog.Close("ingest", s.id, s.ingestLn)
 		s.ingestLn = nil
 	}
 	if n := s.closeIngestConns(); n > 0 {
@@ -486,7 +509,7 @@ func (s *Stream) stopIngestLocked() {
 	}
 	if s.ingestSock != "" {
 		if s.ownsIngestSock() {
-			_ = os.Remove(s.ingestSock)
+			dlog.Remove("ingest", s.ingestSock)
 		} else {
 			dlog.Logf("ingest", "id=%s leaving %s alone: it belongs to a newer listener", s.id, s.ingestSock)
 		}
@@ -1241,6 +1264,7 @@ func (m *Manager) startMemoryScavenger(ctx context.Context, interval time.Durati
 	if interval <= 0 {
 		return
 	}
+	readMetrics := readRuntimeMetrics
 	go func() {
 		t := time.NewTicker(interval)
 		defer t.Stop()
@@ -1255,7 +1279,7 @@ func (m *Manager) startMemoryScavenger(ctx context.Context, interval time.Durati
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				metrics.Read(samples)
+				readMetrics(samples)
 				retained := samples[0].Value.Uint64()
 				// A ring collapse releases first, threshold or not. heap/free counts
 				// memory a GC has already swept; the GOPs a gate just dropped are not
@@ -1561,6 +1585,8 @@ func (m *Manager) RunPinned(ctx context.Context, id string, src puller.Source, c
 	}()
 }
 
+var getIngestStream = (*Manager).GetOrCreate
+
 // RegisterIngest puts a stream in push-fed mode: it listens on
 // <ingestDir>/<id>.sock for the producer (the stream's ffmpeg tee) and fans out
 // whatever it pushes. Returns the socket path the producer must connect to.
@@ -1573,7 +1599,7 @@ func (m *Manager) RegisterIngest(id string, chunk int) (string, error) {
 	// listen used to re-open <id>.sock on a Stream the registry had just dropped,
 	// so the producer connected to an orphan and its accept goroutine leaked.
 	for attempt := 0; attempt < registerAttempts; attempt++ {
-		st := m.GetOrCreate(id)
+		st := getIngestStream(m, id)
 		st.mu.Lock()
 		err := st.startIngestLocked(sock, chunk)
 		st.mu.Unlock()
@@ -1660,7 +1686,7 @@ func (m *Manager) ClientHandler() http.Handler {
 	mux.HandleFunc("/file/", m.serveFile)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
+		writeResponse(w, "healthz", []byte("ok\n"))
 	})
 	return mux
 }
@@ -1705,14 +1731,14 @@ func (m *Manager) serveConnections(w http.ResponseWriter, r *http.Request) {
 		for _, st := range streams {
 			out = append(out, st.connDetails()...)
 		}
-		_ = json.NewEncoder(w).Encode(out)
+		writeJSON(w, r.URL.Path, out)
 		return
 	}
 	uuids := make([]string, 0)
 	for _, st := range streams {
 		uuids = append(uuids, st.connUUIDs()...)
 	}
-	_ = json.NewEncoder(w).Encode(uuids)
+	writeJSON(w, r.URL.Path, uuids)
 }
 
 // DropConnection disconnects every live-TS viewer carrying uuid, across all
@@ -1759,7 +1785,7 @@ func (m *Manager) serveDropConnection(w http.ResponseWriter, r *http.Request) {
 // viewers, restoring the transfer telemetry the legacy chase-read loop wrote to
 // DIVERGENCE_TMP_PATH before the byte path left PHP (ADR 0003, P4). On the rare
 // chance a uuid is live on more than one stream, the higher rate wins.
-func (m *Manager) serveRates(w http.ResponseWriter, _ *http.Request) {
+func (m *Manager) serveRates(w http.ResponseWriter, r *http.Request) {
 	streams := m.connStreams() // the live streams and the files served from disk
 
 	rates := make(map[string]int)
@@ -1776,7 +1802,7 @@ func (m *Manager) serveRates(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(rates)
+	writeJSON(w, r.URL.Path, rates)
 }
 
 // serveSignal queues an admin "send message" text overlay for one viewer uuid
@@ -1873,7 +1899,7 @@ func (m *Manager) serveProbe(w http.ResponseWriter, r *http.Request) {
 	status.HasData = flowing()
 	dlog.Logf("ctl", "id=%s probe result: has_data=%v since_data_ms=%d", id, status.HasData, status.SinceDataMs)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(status)
+	writeJSON(w, r.URL.Path, status)
 }
 
 // serveIngest is the push-fed control surface: PUT /ingest/<id> starts (or
@@ -1893,7 +1919,10 @@ func (m *Manager) serveIngest(w http.ResponseWriter, r *http.Request) {
 			Key   string `json:"key"` // hex AES-128 key for encrypted HLS (optional)
 			IV    string `json:"iv"`  // hex AES-128-CBC IV
 		}
-		_ = json.NewDecoder(r.Body).Decode(&c) // body optional
+		if err := json.NewDecoder(r.Body).Decode(&c); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid ingest request", http.StatusBadRequest)
+			return
+		}
 		sock, err := m.RegisterIngest(id, c.Chunk)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1901,7 +1930,7 @@ func (m *Manager) serveIngest(w http.ResponseWriter, r *http.Request) {
 		}
 		m.GetOrCreate(id).setEnc(c.Key, c.IV)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"socket": sock})
+		writeJSON(w, r.URL.Path, map[string]string{"socket": sock})
 	case http.MethodDelete:
 		m.Unregister(id)
 		w.WriteHeader(http.StatusNoContent)
@@ -1961,12 +1990,12 @@ func (m *Manager) serveControlAll(w http.ResponseWriter, r *http.Request) {
 		// The registered (pullable) ids, for the serve-only agent's two-way
 		// reconcile (register every held proxy, clear everything else).
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string][]string{"streams": m.registeredIDs()})
+		writeJSON(w, r.URL.Path, map[string][]string{"streams": m.registeredIDs()})
 	case http.MethodDelete:
 		n := m.UnregisterAll()
 		dlog.Logf("ctl", "teardown all: unregistered %d stream(s) (DELETE /streams)", n)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]int{"unregistered": n})
+		writeJSON(w, r.URL.Path, map[string]int{"unregistered": n})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -2009,7 +2038,7 @@ func (m *Manager) serveControl(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"running": m.EnsureRunning(sid)})
+		writeJSON(w, r.URL.Path, map[string]any{"running": m.EnsureRunning(sid)})
 		return
 	}
 	switch r.Method {
@@ -2050,7 +2079,7 @@ func (m *Manager) serveControl(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(st.status())
+		writeJSON(w, r.URL.Path, st.status())
 	case http.MethodDelete:
 		m.Unregister(id)
 		w.WriteHeader(http.StatusNoContent)
@@ -2214,6 +2243,9 @@ func (m *Manager) serveLive(w http.ResponseWriter, r *http.Request) {
 	var written int64
 	write := func(b []byte) error {
 		if err := rc.SetWriteDeadline(time.Now().Add(time.Duration(m.writeTimeout.Load()))); err != nil {
+			if !errors.Is(err, http.ErrNotSupported) {
+				return fmt.Errorf("live write deadline: %w", err)
+			}
 			// Deadlines unsupported (shouldn't happen for a real conn) — fall back
 			// to a plain write rather than aborting the viewer.
 			n, werr := w.Write(b)
@@ -2246,7 +2278,11 @@ func (m *Manager) serveLive(w http.ResponseWriter, r *http.Request) {
 	// also flushed once per GOP, a syscall per part on the hot path. One deadline,
 	// one flush per run fixes both.
 	writeRun := func(parts [][]byte) error {
-		deadlined := rc.SetWriteDeadline(time.Now().Add(time.Duration(m.writeTimeout.Load()))) == nil
+		deadlineErr := rc.SetWriteDeadline(time.Now().Add(time.Duration(m.writeTimeout.Load())))
+		if deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
+			return fmt.Errorf("live run write deadline: %w", deadlineErr)
+		}
+		deadlined := deadlineErr == nil
 		for _, p := range parts {
 			n, err := w.Write(p)
 			if cs != nil && n > 0 {
@@ -2304,6 +2340,7 @@ func (m *Manager) serveLive(w http.ResponseWriter, r *http.Request) {
 	runMax := m.runBytes(st, runMeasured)
 	if len(head) > 0 {
 		if err := write(head); err != nil {
+			dlog.WriteError("viewer", "live header stream="+id, err)
 			reason = writeFailReason(err)
 			return
 		}
@@ -2373,6 +2410,7 @@ func (m *Manager) serveLive(w http.ResponseWriter, r *http.Request) {
 			werr := writeRun(burst.Parts)
 			burst.Release()
 			if werr != nil {
+				dlog.WriteError("viewer", "live stream="+id, werr)
 				reason = writeFailReason(werr)
 				return
 			}
@@ -2442,7 +2480,7 @@ func (m *Manager) serveHLS(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(pl))
+		writeResponse(w, "HLS playlist stream="+id, []byte(pl))
 
 	case strings.HasSuffix(file, ".ts"):
 		seq, err := strconv.Atoi(strings.TrimSuffix(file, ".ts"))
@@ -2466,7 +2504,7 @@ func (m *Manager) serveHLS(w http.ResponseWriter, r *http.Request) {
 				}
 				data = st.encryptSegment(m.overlaySegment(data, sig, r.URL.Query().Get("vc")))
 				w.Header().Set("Content-Type", "video/mp2t")
-				_, _ = w.Write(data)
+				writeResponse(w, "HLS segment stream="+id, data)
 				return
 			}
 		}
@@ -2480,7 +2518,7 @@ func (m *Manager) serveHLS(w http.ResponseWriter, r *http.Request) {
 		}
 		dlog.Logf("hls", "id=%s segment %d served (%dKB)", id, seq, len(data)/1024)
 		w.Header().Set("Content-Type", "video/mp2t")
-		_, _ = w.Write(data)
+		writeResponse(w, "HLS segment stream="+id, data)
 
 	default:
 		http.NotFound(w, r)

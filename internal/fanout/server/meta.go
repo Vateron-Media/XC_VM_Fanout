@@ -83,6 +83,8 @@ const metaRefresh = 5 * time.Minute
 // minBitrateWindow is the shortest interval a bitrate is worth computing over.
 const minBitrateWindow = 2 * time.Second
 
+var parseStreamMetadata = tsmeta.Parse
+
 // StreamMetadata returns what is known about a stream, or false when this node
 // does not have it.
 func (m *Manager) StreamMetadata(id string) (StreamMeta, bool) {
@@ -118,7 +120,7 @@ func (m *Manager) StreamMetadata(id string) (StreamMeta, bool) {
 	var parsed tsmeta.Info
 	if needParse {
 		snap := st.Hub.Snapshot(0)
-		parsed = tsmeta.Parse(snap)
+		parsed = parseStreamMetadata(snap)
 	}
 
 	published := st.publishedBytes.Load()

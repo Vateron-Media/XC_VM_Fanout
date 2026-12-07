@@ -7,7 +7,7 @@ import (
 )
 
 // The gateway's decisions, one request each (Phase 12.5: auth adds ≤ 1 ms p99
-// at 5,000 req/s on one core). `go test -bench . -benchmem ./internal/fanout/gateway`.
+// at 5,000 req/s on one core). `GOWORK=off go run ./internal/tests test -bench . -benchmem ./internal/fanout/gateway`.
 
 func BenchmarkJudgeSegment(b *testing.B) {
 	p, token := testPolicy(), liveTok("3", "12_d345.ts", "198.51.100.7")

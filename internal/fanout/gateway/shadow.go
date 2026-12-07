@@ -2,10 +2,13 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // The shadow comparison (ADR 0005, the plan's 12.1 rollout): in shadow,
@@ -74,7 +77,12 @@ func NewShadowBook(path string) *ShadowBook {
 	b := &ShadowBook{pending: map[string]*shadowSide{}, path: path, now: time.Now}
 	if path != "" {
 		if raw, err := os.ReadFile(path); err == nil {
-			_ = json.Unmarshal(raw, &b.state)
+			if err := json.Unmarshal(raw, &b.state); err != nil {
+				dlog.Errorf("gateway", "read shadow state path=%s: %v", path, err)
+				b.state = ShadowState{}
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			dlog.Errorf("gateway", "read shadow state path=%s: %v", path, err)
 		}
 	}
 	return b
@@ -162,17 +170,32 @@ func (b *ShadowBook) expireLocked(now time.Time) {
 }
 
 // saveLocked writes the state, at most every shadowSaveEvery (at once after a disagreement).
+var marshalShadow = json.Marshal
+var renameShadow = os.Rename
+
 func (b *ShadowBook) saveLocked(now time.Time) {
 	if b.path == "" || (!b.dirty && now.Sub(b.savedAt) < shadowSaveEvery) {
 		return
 	}
-	raw, err := json.Marshal(b.state)
+	raw, err := marshalShadow(b.state)
 	if err != nil {
+		dlog.Errorf("gateway", "encode shadow state path=%s: %v", b.path, err)
 		return
 	}
 	tmp := b.path + ".tmp"
-	if os.MkdirAll(filepath.Dir(b.path), 0o755) == nil && os.WriteFile(tmp, raw, 0o644) == nil {
-		_ = os.Rename(tmp, b.path)
+	if err := os.MkdirAll(filepath.Dir(b.path), 0o755); err != nil {
+		dlog.Errorf("gateway", "create shadow directory path=%s: %v", filepath.Dir(b.path), err)
+		return
+	}
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		dlog.Errorf("gateway", "write shadow state path=%s: %v", tmp, err)
+		dlog.Remove("gateway", tmp)
+		return
+	}
+	if err := renameShadow(tmp, b.path); err != nil {
+		dlog.Errorf("gateway", "rename shadow state path=%s: %v", b.path, err)
+		dlog.Remove("gateway", tmp)
+		return
 	}
 	b.savedAt, b.dirty = now, false
 }

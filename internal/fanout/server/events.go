@@ -5,11 +5,16 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // GET /events (control socket) is this daemon's feed of monitor transitions,
@@ -65,23 +70,36 @@ type eventLog struct {
 	latest map[string]monitorStateView
 }
 
+var eventRandom = rand.Read
+var marshalFingerprint = json.Marshal
+
 func newEventLog() *eventLog {
 	b := make([]byte, 8)
-	rand.Read(b)
-	return &eventLog{boot: hex.EncodeToString(b), wake: make(chan struct{}), last: map[string]string{}, latest: map[string]monitorStateView{}}
+	boot := ""
+	if _, err := eventRandom(b); err != nil {
+		dlog.Errorf("monitor", "create event instance ID: %v", err)
+		// This identifies a monitoring instance; it is not an authentication token.
+		boot = fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+	} else {
+		boot = hex.EncodeToString(b)
+	}
+	return &eventLog{boot: boot, wake: make(chan struct{}), last: map[string]string{}, latest: map[string]monitorStateView{}}
 }
 
 // fingerprint is what counts as a transition: everything but the counters
 // that move on their own (uptime, the sampled bitrate).
-func fingerprint(v monitorStateView) string {
+func fingerprint(v monitorStateView) (string, error) {
 	v.UptimeMS = 0
 	if v.Meta != nil {
 		m := *v.Meta
 		m.BitrateKbps = 0
 		v.Meta = &m
 	}
-	b, _ := json.Marshal(v)
-	return string(b)
+	b, err := marshalFingerprint(v)
+	if err != nil {
+		return "", fmt.Errorf("encode monitor fingerprint: %w", err)
+	}
+	return string(b), nil
 }
 
 // observe records the states seen now and publishes the ones that changed.
@@ -96,7 +114,11 @@ func (l *eventLog) observe(states map[string]monitorStateView) {
 	sort.Strings(ids) // one order for transitions seen in the same tick
 	for _, id := range ids {
 		v := states[id]
-		fp := fingerprint(v)
+		fp, err := fingerprint(v)
+		if err != nil {
+			dlog.Errorf("monitor", "stream=%s observe state: %v", id, err)
+			continue
+		}
 		l.latest[id] = v
 		if l.last[id] == fp {
 			continue
@@ -220,8 +242,15 @@ func (m *Manager) serveEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	seq, _ := strconv.ParseUint(q.Get("since"), 10, 64)
-	wait, _ := strconv.Atoi(q.Get("wait"))
+	seq, seqErr := strconv.ParseUint(q.Get("since"), 10, 64)
+	if seqErr != nil && !errors.Is(seqErr, strconv.ErrRange) {
+		seq = 0 // Optional missing/malformed cursor starts from the beginning.
+	}
+	wait, waitErr := strconv.Atoi(q.Get("wait"))
+	if waitErr != nil && !errors.Is(waitErr, strconv.ErrRange) {
+		wait = 0 // Optional missing/malformed wait does not long-poll.
+	}
+	// Range errors retain the parser's saturated values for compatibility.
 	deadline := time.NewTimer(min(EventsMaxWait, time.Duration(max(0, wait))*time.Second))
 	defer deadline.Stop()
 	for {
@@ -239,7 +268,7 @@ func (m *Manager) serveEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(out)
+		writeJSON(w, r.URL.Path, out)
 		return
 	}
 }

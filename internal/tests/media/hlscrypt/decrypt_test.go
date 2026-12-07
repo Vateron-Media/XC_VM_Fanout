@@ -88,3 +88,13 @@ func TestDecryptsThePanelsOwnSegments(t *testing.T) {
 		t.Errorf("plaintext is %d bytes, not a whole number of TS packets", len(got))
 	}
 }
+
+func TestRejectMismatchedPaddingBytes(t *testing.T) {
+	key, iv := make([]byte, 16), make([]byte, 16)
+	encrypted := EncryptCBC([]byte("a"), key, iv)
+	// Corrupt the IV so plaintext padding keeps its length but changes its first byte.
+	iv[1] = 1
+	if _, err := DecryptCBC(encrypted, key, iv); !errors.Is(err, ErrCiphertext) {
+		t.Fatalf("mismatched padding accepted: %v", err)
+	}
+}

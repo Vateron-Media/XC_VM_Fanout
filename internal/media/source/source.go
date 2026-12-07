@@ -46,6 +46,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/shared/redact"
 )
 
@@ -63,11 +64,12 @@ const DefaultSourceIdleTimeout = 8 * time.Second
 // read forever: no error, so no reconnect, so a channel that is silently dead
 // until something downstream happens to notice.
 type idleTimeoutReader struct {
-	rc   io.ReadCloser
-	idle time.Duration
-	last atomic.Int64 // unixnano of the last byte received
-	done chan struct{}
-	once sync.Once
+	rc     io.ReadCloser
+	idle   time.Duration
+	origin time.Time    // immutable monotonic origin; wall-clock jumps must not age the source
+	last   atomic.Int64 // elapsed nanoseconds at the last byte received
+	done   chan struct{}
+	once   sync.Once
 	// stalled records that the watchdog, not the consumer and not the upstream,
 	// is why rc is closed. Without it the read error that follows is whatever
 	// closing happened to produce — "io: read/write on closed pipe", "use of
@@ -98,8 +100,8 @@ func WrapIdleTimeout(rc io.ReadCloser, idle time.Duration) io.ReadCloser {
 }
 
 func newIdleTimeout(rc io.ReadCloser, idle time.Duration) *idleTimeoutReader {
-	r := &idleTimeoutReader{rc: rc, idle: idle, done: make(chan struct{})}
-	r.last.Store(time.Now().UnixNano())
+	r := &idleTimeoutReader{rc: rc, idle: idle, origin: time.Now(), done: make(chan struct{})}
+	r.last.Store(int64(time.Since(r.origin)))
 	go r.watch()
 	return r
 }
@@ -125,21 +127,35 @@ func (r *idleTimeoutReader) watch() {
 		case <-r.done:
 			return
 		case <-t.C:
-			if time.Since(time.Unix(0, r.last.Load())) > r.idle {
+			if time.Since(r.origin)-time.Duration(r.last.Load()) > r.idle {
 				// Flagged BEFORE the close, so the Read it unblocks can
 				// already see why it is failing.
 				r.stalled.Store(true)
-				_ = r.rc.Close() // unblock a stuck Read: it returns an error
+				closeSourceLogged(r.rc, "close idle upstream")
 				return
 			}
 		}
 	}
 }
 
+func closeSource(c io.Closer) error {
+	err := c.Close()
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) || errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+func closeSourceLogged(c io.Closer, operation string) {
+	if err := closeSource(c); err != nil {
+		dlog.Errorf("source", "%s: %s", operation, redact.Text(err.Error()))
+	}
+}
+
 func (r *idleTimeoutReader) Read(p []byte) (int, error) {
 	n, err := r.rc.Read(p)
 	if n > 0 {
-		r.last.Store(time.Now().UnixNano())
+		r.last.Store(int64(time.Since(r.origin)))
 	}
 	// Name the watchdog as the cause. puller.Run logs this error verbatim and
 	// remux writes it to <id>.errors, so it is the only place an operator can
@@ -243,13 +259,14 @@ func openFile(name string) (io.ReadCloser, error) {
 	n, err := io.ReadFull(f, head)
 	head = head[:n]
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-		_ = f.Close()
-		return nil, fmt.Errorf("%w: %s: read: %v", ErrUnsupportedSource, name, err)
+		return nil, errors.Join(fmt.Errorf("%w: %s: read: %w", ErrUnsupportedSource, name, err), sourceFileClose(f))
 	}
 	if looksLikeTS(head) {
 		return &prefixedReadCloser{r: io.MultiReader(bytes.NewReader(head), f), c: f}, nil
 	}
-	_ = f.Close()
+	if err := sourceFileClose(f); err != nil {
+		return nil, fmt.Errorf("%w: close local source %s: %w", ErrUnsupportedSource, name, err)
+	}
 	if n == 0 {
 		// An empty file says nothing about WHAT it is — a producer that has not
 		// written yet looks exactly like this — so it stays an ordinary failure
@@ -265,6 +282,9 @@ func openFile(name string) (io.ReadCloser, error) {
 	}
 	return nil, fmt.Errorf("%w: %s: not an mpegts stream", ErrFormat, name)
 }
+
+var sourceFileClose = (*os.File).Close
+var closeMulticastFD = syscall.Close
 
 // newStreamClient opens a CONTINUOUS live source body. Unlike the pull client it
 // has NO whole-request Timeout — the body streams indefinitely and a Timeout
@@ -346,15 +366,13 @@ func openHTTP(ctx context.Context, u *url.URL, opt Options) (io.ReadCloser, erro
 // governs the whole session.
 func AdoptHTTP(ctx context.Context, resp *http.Response, opt Options) (io.ReadCloser, error) {
 	if resp.StatusCode/100 != 2 {
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("%w: http %d", ErrUnsupportedSource, resp.StatusCode)
+		return nil, errors.Join(fmt.Errorf("%w: http %d", ErrUnsupportedSource, resp.StatusCode), closeSource(resp.Body))
 	}
 	// Every fetch from here on — playlist polls and segments — is ours, so a
 	// proxy this package cannot use must stop the source here rather than send
 	// those fetches out direct from the node's own IP.
 	if err := opt.checkProxy(); err != nil {
-		_ = resp.Body.Close()
-		return nil, err
+		return nil, errors.Join(err, closeSource(resp.Body))
 	}
 	final := resp.Request.URL // honour redirects when resolving segment URIs
 	// Adoption must retain the original credential scope, even after a redirect.
@@ -401,8 +419,7 @@ func AdoptHTTP(ctx context.Context, resp *http.Response, opt Options) (io.ReadCl
 	n, err := io.ReadFull(body, head)
 	head = head[:n]
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-		_ = body.Close()
-		return nil, fmt.Errorf("%w: %s: read: %v", ErrUnsupportedSource, redactURL(final), err)
+		return nil, errors.Join(fmt.Errorf("%w: %s: read: %w", ErrUnsupportedSource, redactURL(final), err), closeSource(body))
 	}
 	switch {
 	case looksLikeTS(head):
@@ -411,7 +428,9 @@ func AdoptHTTP(ctx context.Context, resp *http.Response, opt Options) (io.ReadCl
 	case looksLikePlaylist(head):
 		return adoptHLS(ctx, final, opt, head, body)
 	}
-	_ = body.Close()
+	if err := closeSource(body); err != nil {
+		return nil, fmt.Errorf("%w: close source %s: %w", ErrUnsupportedSource, redactURL(final), err)
+	}
 	if n == 0 {
 		// 200 and then not one byte is a source that is DOWN, not a source in
 		// another container: an origin blip, a backend restart, an account
@@ -438,15 +457,23 @@ func AdoptHTTP(ctx context.Context, resp *http.Response, opt Options) (io.ReadCl
 // adoptHLS finishes reading a playlist whose first bytes have already been
 // consumed and hands the manifest to the HLS puller, so it is not fetched a
 // second time. Always closes body.
-func adoptHLS(ctx context.Context, base *url.URL, opt Options, head []byte, body io.ReadCloser) (io.ReadCloser, error) {
-	defer body.Close()
+func adoptHLS(ctx context.Context, base *url.URL, opt Options, head []byte, body io.ReadCloser) (reader io.ReadCloser, result error) {
+	defer func() {
+		if err := closeSource(body); err != nil {
+			result = errors.Join(result, fmt.Errorf("close playlist response: %w", err))
+			if reader != nil {
+				closeSourceLogged(reader, "close HLS source after playlist close failure")
+				reader = nil
+			}
+		}
+	}()
 	// Closing the body is what unblocks a read that is trickling rather than
 	// stalled; see playlistReadDeadline.
-	stop := time.AfterFunc(playlistReadDeadline, func() { _ = body.Close() })
+	stop := time.AfterFunc(playlistReadDeadline, func() { closeSourceLogged(body, "close playlist after read deadline") })
 	defer stop.Stop()
 	rest, err := io.ReadAll(io.LimitReader(body, maxPlaylistBytes-int64(len(head))))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: read playlist: %v", ErrUnsupportedSource, redactURL(base), err)
+		return nil, fmt.Errorf("%w: %s: read playlist: %w", ErrUnsupportedSource, redactURL(base), err)
 	}
 	manifest := make([]byte, 0, len(head)+len(rest))
 	manifest = append(append(manifest, head...), rest...)
@@ -629,6 +656,16 @@ func listenUDP(addr *net.UDPAddr, localaddr string) (*net.UDPConn, error) {
 	return wild, nil
 }
 
+var (
+	multicastSocket     = syscall.Socket
+	multicastReuseAddr  = syscall.SetsockoptInt
+	multicastBind       = syscall.Bind
+	multicastMembership = syscall.SetsockoptIPMreq
+	multicastPacketConn = net.FilePacketConn
+	networkInterfaces   = net.Interfaces
+	interfaceAddrs      = (*net.Interface).Addrs
+)
+
 // listenMulticastGroup4 opens an IPv4 multicast socket BOUND TO THE GROUP address
 // — so the kernel filters delivery by destination and groups sharing a UDP port
 // do not mix (XC_VM #442) — and joins the group on the interface that carries
@@ -646,38 +683,37 @@ func listenMulticastGroup4(addr *net.UDPAddr, localaddr string) (*net.UDPConn, e
 	var group [4]byte
 	copy(group[:], addr.IP.To4())
 
-	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_UDP)
+	fd, err := multicastSocket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_UDP)
 	if err != nil {
 		return nil, err
 	}
 	// Any failure from here must close the raw fd.
-	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
-		syscall.Close(fd)
-		return nil, err
+	if err := multicastReuseAddr(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+		return nil, errors.Join(err, closeMulticastFD(fd))
 	}
-	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Port: addr.Port, Addr: group}); err != nil {
-		syscall.Close(fd)
-		return nil, err
+	if err := multicastBind(fd, &syscall.SockaddrInet4{Port: addr.Port, Addr: group}); err != nil {
+		return nil, errors.Join(err, closeMulticastFD(fd))
 	}
 	mreq := &syscall.IPMreq{Multiaddr: group}
 	if iface != nil {
 		copy(mreq.Interface[:], iface.To4())
 	}
-	if err := syscall.SetsockoptIPMreq(fd, syscall.IPPROTO_IP, syscall.IP_ADD_MEMBERSHIP, mreq); err != nil {
-		syscall.Close(fd)
-		return nil, err
+	if err := multicastMembership(fd, syscall.IPPROTO_IP, syscall.IP_ADD_MEMBERSHIP, mreq); err != nil {
+		return nil, errors.Join(err, closeMulticastFD(fd))
 	}
 	// Hand the fd to net via an *os.File; net.FilePacketConn dups it, so close ours.
 	f := os.NewFile(uintptr(fd), "udp-multicast")
-	pc, err := net.FilePacketConn(f)
-	f.Close()
+	pc, err := multicastPacketConn(f)
+	closeErr := sourceFileClose(f)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, closeErr)
+	}
+	if closeErr != nil {
+		return nil, errors.Join(fmt.Errorf("close original multicast descriptor: %w", closeErr), closeSource(pc))
 	}
 	conn, ok := pc.(*net.UDPConn)
 	if !ok {
-		pc.Close()
-		return nil, fmt.Errorf("%w: multicast socket is not a udp conn", ErrUnsupportedSource)
+		return nil, errors.Join(fmt.Errorf("%w: multicast socket is not a udp conn", ErrUnsupportedSource), closeSource(pc))
 	}
 	return conn, nil
 }
@@ -689,12 +725,12 @@ func interfaceForIP(raw string) (*net.Interface, error) {
 	if ip == nil {
 		return nil, fmt.Errorf("%w: localaddr %q is not an ip address", ErrUnsupportedSource, raw)
 	}
-	ifis, err := net.Interfaces()
+	ifis, err := networkInterfaces()
 	if err != nil {
 		return nil, err
 	}
 	for i := range ifis {
-		addrs, err := ifis[i].Addrs()
+		addrs, err := interfaceAddrs(&ifis[i])
 		if err != nil {
 			continue
 		}
@@ -721,7 +757,7 @@ func interfaceForIP(raw string) (*net.Interface, error) {
 // shredded segments. (The TS-passthrough path escaped this only by accident,
 // because it wraps the reader in a bufio.Reader.)
 type udpReader struct {
-	conn *net.UDPConn
+	conn net.Conn
 	ctx  context.Context
 
 	// done releases the ctx watcher when this reader closes. Without it the
@@ -764,7 +800,9 @@ func (r *udpReader) Read(p []byte) (int, error) {
 	// 60s read deadline is the upper bound between live datagrams —
 	// if the source vanishes we want Read to return rather than block
 	// the demuxer forever.
-	_ = r.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	if err := r.conn.SetReadDeadline(time.Now().Add(60 * time.Second)); err != nil {
+		return 0, fmt.Errorf("set UDP read deadline: %w", err)
+	}
 	n, err := r.conn.Read(r.buf)
 	r.off, r.n = 0, n
 	if n > 0 && r.rtp {
@@ -823,7 +861,7 @@ func (r *udpReader) Close() error {
 func (r *udpReader) watch() {
 	select {
 	case <-r.ctx.Done():
-		_ = r.conn.Close()
+		closeSourceLogged(r.conn, "close cancelled UDP source")
 	case <-r.done:
 	}
 }

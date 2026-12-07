@@ -5,11 +5,12 @@
 package server
 
 import (
-	"encoding/json"
 	"net/http"
 	"runtime/metrics"
 	"sort"
 )
+
+var readRuntimeMetrics = metrics.Read
 
 // memoryReportTop is how many of the largest rings GET /memory lists.
 const memoryReportTop = 10
@@ -80,7 +81,7 @@ func (m *Manager) serveMemory(w http.ResponseWriter, r *http.Request) {
 		{Name: "/memory/classes/total:bytes"},
 		{Name: "/memory/classes/heap/released:bytes"},
 	}
-	metrics.Read(samples)
+	readRuntimeMetrics(samples)
 	val := func(i int) uint64 {
 		if samples[i].Value.Kind() == metrics.KindUint64 {
 			return samples[i].Value.Uint64()
@@ -90,5 +91,5 @@ func (m *Manager) serveMemory(w http.ResponseWriter, r *http.Request) {
 	out.HeapInUseBytes, out.HeapGoalBytes, out.MappedBytes, out.ReleasedBytes = val(0), val(1), val(2), val(3)
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
+	writeJSON(w, r.URL.Path, out)
 }

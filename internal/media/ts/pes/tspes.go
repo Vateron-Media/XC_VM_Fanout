@@ -229,9 +229,6 @@ func StartsKeyframe(pkt []byte, streamType byte) bool {
 			i++
 			continue
 		}
-		if k >= len(es) {
-			return false
-		}
 		switch streamType {
 		case StreamTypeH264:
 			switch es[k] & 0x1f {

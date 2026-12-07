@@ -91,7 +91,7 @@ func (m *Manager) serveMonitor(w http.ResponseWriter, r *http.Request) {
 		// reconciles streams_servers from this one call, which is what retires
 		// its periodic ffprobe.
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(m.monitorState(id, st))
+		writeJSON(w, r.URL.Path, m.monitorState(id, st))
 
 	case http.MethodDelete:
 		if m.vitals != nil {
@@ -145,13 +145,13 @@ func (m *Manager) serveMonitorSource(w http.ResponseWriter, r *http.Request, id 
 // serveMonitors lists the streams this node is supervising, so the panel can
 // reconcile after a daemon restart: anything it expected to be supervised and
 // is not listed here needs handing over again.
-func (m *Manager) serveMonitors(w http.ResponseWriter, _ *http.Request) {
+func (m *Manager) serveMonitors(w http.ResponseWriter, r *http.Request) {
 	ids := []string{}
 	if m.sup != nil {
 		ids = m.sup.IDs()
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(ids)
+	writeJSON(w, r.URL.Path, ids)
 }
 
 // monitorStateView is GET /monitor/<id>'s body: supervision state plus the
@@ -176,7 +176,7 @@ func (m *Manager) monitorState(id string, st supervisor.State) monitorStateView 
 // whether a new hand-over would be taken right now, and `daemon_pid` is what the
 // panel records as a supervised stream's monitor_pid — known before it hands one
 // over, so the row can say "watched" before the daemon starts anything.
-func (m *Manager) serveMonitorStates(w http.ResponseWriter, _ *http.Request) {
+func (m *Manager) serveMonitorStates(w http.ResponseWriter, r *http.Request) {
 	out := struct {
 		Accepting bool                        `json:"accepting"`
 		DaemonPID int                         `json:"daemon_pid"`
@@ -191,7 +191,7 @@ func (m *Manager) serveMonitorStates(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
+	writeJSON(w, r.URL.Path, out)
 }
 
 // Features names what this daemon can be handed, for a panel that may be newer
@@ -235,11 +235,16 @@ func (m *Manager) EnableSupervision(encoder ...string) {
 	m.EnableSupervisionWithDrivers(bin, nil)
 }
 
+var monitorExecutable = os.Executable
+
 func (m *Manager) EnableSupervisionWithDrivers(bin string, drivers map[string]string, encoderConfigs ...map[string]string) {
 	m.sourceEncoders = map[string]string{"": bin, bin: bin, filepath.Base(bin): bin}
 	m.vitals = newVitalsSampler()
 	m.meta = newMetaCache()
-	exe, _ := os.Executable()
+	exe, err := monitorExecutable()
+	if err != nil {
+		dlog.Errorf("monitor", "resolve native fanout executable: %v", err)
+	}
 	encoders := []string{}
 	if len(encoderConfigs) > 0 {
 		for _, path := range encoderConfigs[0] {

@@ -5,6 +5,7 @@
 package remux
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -38,7 +39,10 @@ func (p *progress) add(n int) {
 	p.winBytes += int64(n)
 }
 
-func (p *progress) report(st tsseg.Stats, final bool) {
+var progressWrite = (*os.File).WriteString
+var progressClose = (*os.File).Close
+
+func (p *progress) report(st tsseg.Stats, final bool) error {
 	now := time.Now()
 	if el := now.Sub(p.winStart).Seconds(); el >= 1 {
 		p.kbps = float64(p.winBytes*8) / el / 1000
@@ -74,10 +78,17 @@ func (p *progress) report(st tsseg.Stats, final bool) {
 
 	f, err := os.OpenFile(p.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
-		return
+		return fmt.Errorf("open progress %s: %w", p.path, err)
 	}
-	_, _ = f.WriteString(b.String())
-	_ = f.Close()
+	_, writeErr := progressWrite(f, b.String())
+	closeErr := progressClose(f)
+	if writeErr != nil {
+		writeErr = fmt.Errorf("write progress %s: %w", p.path, writeErr)
+	}
+	if closeErr != nil {
+		closeErr = fmt.Errorf("close progress %s: %w", p.path, closeErr)
+	}
+	return errors.Join(writeErr, closeErr)
 }
 
 // clock renders microseconds as ffmpeg does: HH:MM:SS.micro.

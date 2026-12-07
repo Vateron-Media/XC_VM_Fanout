@@ -15,12 +15,23 @@ package redact
 
 import (
 	"net/url"
+	"regexp"
 	"strings"
 )
 
 // mask replaces a secret. It matches net/url's own placeholder so a redacted
 // userinfo reads the same whether it came from URL below or from u.Redacted().
 const mask = "xxxxx"
+
+var textURLs = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+`)
+
+// Text masks source credentials in a diagnostic containing one or more URLs.
+func Text(message string) string {
+	return textURLs.ReplaceAllStringFunc(message, func(raw string) string {
+		address := strings.TrimRight(raw, "),;")
+		return URL(address) + raw[len(address):]
+	})
+}
 
 // credPrefixes are the XC path shapes whose next two segments are the account:
 // /live/<user>/<pass>/<id>.ts and its siblings for HLS, VOD and timeshift.

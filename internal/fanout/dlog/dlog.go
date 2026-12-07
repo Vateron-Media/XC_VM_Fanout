@@ -2,9 +2,9 @@
 // XC_VM_Fanout — https://github.com/Vateron-Media/XC_VM_Fanout
 // See LICENSE and LICENSE-ADDITIONAL-TERMS.md
 
-// Package dlog is the daemon's optional debug log: a thin wrapper over the
-// standard logger that stays silent unless debug mode is enabled (-debug,
-// -debug-cats or XC_FANOUT_DEBUG). When off, every call is a single atomic load
+// Package dlog provides optional debug output and unconditional operational
+// error reports through the standard logger. Logf stays silent unless debug
+// mode is enabled (-debug, -debug-cats or XC_FANOUT_DEBUG). When off, Logf is a single atomic load
 // and returns before formatting, so the hot paths (per-chunk publish, per-viewer
 // write) pay almost nothing for the instrumentation left in place.
 //
@@ -25,11 +25,49 @@
 package dlog
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"log"
+	"net"
+	"os"
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/shared/redact"
 )
+
+// Errorf reports operational failures even when optional debug output is off.
+func Errorf(cat, format string, args ...any) {
+	log.Printf("[error %s] %s", cat, redact.Text(fmt.Sprintf(format, args...)))
+}
+
+// WriteError keeps expected viewer disconnects in optional debug output while
+// reporting other response failures unconditionally.
+func WriteError(cat, resource string, err error) {
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+		Logf(cat, "%s", redact.Text(fmt.Sprintf("write %s: %v", resource, err)))
+		return
+	}
+	Errorf(cat, "write %s: %v", resource, err)
+}
+
+// Close reports failed cleanup, excluding an already closed resource or EOF.
+func Close(cat, resource string, closer io.Closer) {
+	if err := closer.Close(); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, os.ErrClosed) && !errors.Is(err, io.EOF) {
+		Errorf(cat, "close %s: %v", resource, err)
+	}
+}
+
+// Remove logs failed idempotent cleanup; a missing file is already removed.
+func Remove(cat, path string) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		Errorf(cat, "remove %s: %v", path, err)
+	}
+}
 
 // filter is the active selection. A nil pointer means debug is off entirely; a
 // non-nil one with all=true means every category. Held in a single atomic

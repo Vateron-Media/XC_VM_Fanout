@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // agentTimeout bounds one call to the node's agent; past it, PHP answers.
@@ -68,7 +70,7 @@ func (a *AgentConns) call(method, path, body string) (ended, ok bool) {
 	if err != nil {
 		return false, false
 	}
-	defer resp.Body.Close()
+	defer dlog.Close("gateway", "agent response", resp.Body)
 	switch resp.StatusCode {
 	case http.StatusNotFound:
 		return false, true
@@ -107,10 +109,11 @@ func phpNonEmpty(raw json.RawMessage) bool {
 		return x != "" && x != "0"
 	case []any:
 		return len(x) > 0
-	case map[string]any:
-		return len(x) > 0
 	}
-	return true
+	// The remaining json.Unmarshal type is an object; a checked assertion also
+	// keeps unexpected values empty instead of panicking.
+	object, _ := v.(map[string]any)
+	return len(object) > 0
 }
 
 // Get is AgentConnections::get: the viewer's record, whether there is one,
@@ -124,7 +127,7 @@ func (a *AgentConns) Get(uuid string) (rec map[string]json.RawMessage, found, ok
 	if err != nil {
 		return nil, false, false
 	}
-	defer resp.Body.Close()
+	defer dlog.Close("gateway", "agent response", resp.Body)
 	switch resp.StatusCode {
 	case http.StatusNotFound:
 		return nil, false, true
@@ -173,7 +176,7 @@ func (a *AgentConns) put(client *http.Client, uuid string, rec map[string]json.R
 	if err != nil {
 		return false, false
 	}
-	defer resp.Body.Close()
+	defer dlog.Close("gateway", "agent response", resp.Body)
 	if resp.StatusCode == http.StatusForbidden && admission != "" {
 		var out map[string]json.RawMessage
 		if json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out) == nil && string(out["admit"]) == "false" {
@@ -181,15 +184,21 @@ func (a *AgentConns) put(client *http.Client, uuid string, rec map[string]json.R
 		}
 		return false, false
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		dlog.Errorf("gateway", "read agent put response: %v", err)
+		return false, false
+	}
 	return resp.StatusCode == http.StatusOK, false
 }
 
 // Oldest is AgentConnections::oldest: the address of the line's oldest open
 // connection, whether there is one, and whether the agent answered.
+var newOldestRequest = http.NewRequest
+
 func (a *AgentConns) Oldest(lineID int64) (ip string, found, answered bool) {
-	req, err := http.NewRequest(http.MethodPost, "http://agent/v1/conn/oldest", strings.NewReader(fmt.Sprintf(`{"user_id":%d}`, lineID)))
+	req, err := newOldestRequest(http.MethodPost, "http://agent/v1/conn/oldest", strings.NewReader(fmt.Sprintf(`{"user_id":%d}`, lineID)))
 	if err != nil {
+		dlog.Errorf("gateway", "create agent oldest request line=%d: %v", lineID, err)
 		return "", false, false
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -197,7 +206,7 @@ func (a *AgentConns) Oldest(lineID int64) (ip string, found, answered bool) {
 	if err != nil {
 		return "", false, false
 	}
-	defer resp.Body.Close()
+	defer dlog.Close("gateway", "agent response", resp.Body)
 	switch resp.StatusCode {
 	case http.StatusNotFound:
 		return "", false, true

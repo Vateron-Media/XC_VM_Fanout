@@ -3,8 +3,9 @@ package front
 import (
 	"context"
 	"log"
-	"os"
 	"time"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // ServeManaged binds the node's listen set — parsed from the two nginx ports
@@ -16,9 +17,7 @@ import (
 // drains every listener.
 func (s *Server) ServeManaged(certs *CertReloader, httpPortsPath, httpsPortsPath string, poll, drain time.Duration) (*Manager, func(), error) {
 	mgr := NewManager(s, certs.TLSConfig(), drain)
-	h, _ := os.ReadFile(httpPortsPath)
-	hs, _ := os.ReadFile(httpsPortsPath)
-	specs, err := ParseListenSet(string(h), string(hs))
+	specs, err := loadListenSet(httpPortsPath, httpsPortsPath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -41,7 +40,9 @@ func (s *Server) ServeManaged(certs *CertReloader, httpPortsPath, httpsPortsPath
 		stopWatch()
 		ctx, cancel := context.WithTimeout(context.Background(), drain)
 		defer cancel()
-		_ = mgr.Shutdown(ctx)
+		if err := mgr.Shutdown(ctx); err != nil {
+			dlog.Errorf("front", "shutdown listeners: %v", err)
+		}
 	}
 	return mgr, stop, nil
 }

@@ -46,7 +46,7 @@ listeners and therefore need permission to create sockets. Each test starts its 
 | `ingest` | 188-byte packet alignment across read boundaries. |
 | `puller` | Source classification (direct mp2t vs ffmpeg remux), cold-start ffmpeg args, reconnect, and ffmpeg-failure surfacing (see below). |
 | `server` | The HTTP surfaces end to end: control API (register / ingest / signal / probe), live-TS and HLS serving, connection & rate tracking, the idle-stop reaper, the debug-stats snapshot, and a dedicated stalled-viewer reset (`serve_live_stall_test.go`). |
-| `dlog` | The debug log toggles on/off and stays silent when disabled. |
+| `dlog` | Debug filtering; operational errors remain visible when debug is disabled, with credentials masked. |
 
 Synthetic MPEG-TS inputs come from the `internal/testkit/tsfixture` helper (hand-built PAT/PMT/keyframe
 packets), so most tests are pure and deterministic with no external tools.
@@ -67,7 +67,8 @@ ffmpeg is exercised two ways, on purpose:
   binary and font it used** when present — so a test run always makes clear whether the real
   encode path was exercised or skipped, rather than silently passing.
 
-Debug logging is off during tests; a test that wants to assert on log output enables it and
+Debug logging is off during tests. Operational errors still use the standard logger.
+A test that wants to assert on debug output enables it and
 captures the log writer (see `internal/tests/fanout/dlog/*_test.go` for the pattern).
 
 ### End-to-end bench

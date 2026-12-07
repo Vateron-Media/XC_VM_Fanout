@@ -352,16 +352,12 @@ func hevcPictureSize(es []byte) (int, int, bool) {
 func parseHEVCSPS(b []byte) (int, int, bool) {
 	r := &bitReader{buf: b}
 
-	if _, ok := r.bits(4); !ok { // sps_video_parameter_set_id
-		return 0, 0, false
-	}
-	maxSubLayersMinus1, ok := r.bits(3)
+	// The first byte holds the VPS id, sub-layer count and temporal nesting flag.
+	header, ok := r.bits(8)
 	if !ok {
 		return 0, 0, false
 	}
-	if _, ok := r.bit(); !ok { // sps_temporal_id_nesting_flag
-		return 0, 0, false
-	}
+	maxSubLayersMinus1 := (header >> 1) & 7
 	if !skipProfileTierLevel(r, int(maxSubLayersMinus1)) {
 		return 0, 0, false
 	}

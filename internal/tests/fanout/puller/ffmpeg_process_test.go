@@ -149,12 +149,13 @@ func TestFfmpegWrapperLeavesNoOrphan(t *testing.T) {
 
 	// And the grandchild must be gone, not reparented to init and still pulling.
 	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && alive(worker) {
+	for time.Now().Before(deadline) {
+		if !alive(worker) {
+			return // A reaped PID can be reused; do not inspect it again.
+		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if alive(worker) {
-		t.Fatalf("pid %d survived the stream stop: an orphan ffmpeg still holds the provider connection", worker)
-	}
+	t.Fatalf("pid %d survived the stream stop: an orphan ffmpeg still holds the provider connection", worker)
 }
 
 // TestFfmpegWaitBoundedByADescendantHoldingStderr: even when something the

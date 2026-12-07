@@ -577,7 +577,9 @@ func (s *Segmenter) write(pkt []byte) {
 // abandon discards the open segment; the next keyframe opens a fresh one.
 func (s *Segmenter) abandon() {
 	if s.f != nil {
-		s.f.Abort()
+		if err := s.f.Abort(); err != nil {
+			s.cfg.Logf("segment %d: abort: %v", s.seq, err)
+		}
 	}
 	s.f, s.w, s.segOpen = nil, nil, false
 }
@@ -613,7 +615,7 @@ func (s *Segmenter) finalize() {
 	if err == nil {
 		err = s.f.Commit() // a failed one removes the temporary file
 	} else {
-		s.f.Abort()
+		err = errors.Join(err, s.f.Abort())
 	}
 	s.f, s.w, s.segOpen = nil, nil, false
 	if err != nil {
@@ -664,7 +666,11 @@ func (s *Segmenter) render() string {
 func (s *Segmenter) prune() {
 	keep := s.cfg.ListSize + s.cfg.KeepExtra
 	for len(s.written) > keep {
-		_ = os.Remove(fmt.Sprintf(s.cfg.SegPattern, s.written[0].seq))
+		path := fmt.Sprintf(s.cfg.SegPattern, s.written[0].seq)
+		if err := removeSegmentFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.cfg.Logf("segment %d: prune %s: %v", s.written[0].seq, path, err)
+			return
+		}
 		s.written = s.written[1:]
 	}
 }
@@ -673,15 +679,20 @@ func (s *Segmenter) prune() {
 // prefix+digits(+.tmp) names are touched, so a stream whose id is a prefix of
 // another's (1 and 10) never deletes its neighbour's files.
 func (s *Segmenter) sweep() {
-	_ = os.Remove(s.cfg.Playlist)
+	if err := removeSegmentFile(s.cfg.Playlist); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.cfg.Logf("playlist: remove stale %s: %v", s.cfg.Playlist, err)
+	}
 	dir, base := filepath.Split(s.cfg.SegPattern)
 	i := strings.Index(base, "%d")
 	if i < 0 { // normalise rejects such a pattern; never index at -1 if it ever slips
 		return
 	}
 	prefix, suffix := base[:i], base[i+2:]
-	entries, err := os.ReadDir(filepath.Clean(dir))
+	entries, err := readSegmentDirectory(filepath.Clean(dir))
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			s.cfg.Logf("segments: list stale files in %s: %v", dir, err)
+		}
 		return
 	}
 	for _, e := range entries {
@@ -698,9 +709,15 @@ func (s *Segmenter) sweep() {
 		if mid == "" || strings.Trim(mid, "0123456789") != "" {
 			continue
 		}
-		_ = os.Remove(filepath.Join(dir, name))
+		path := filepath.Join(dir, name)
+		if err := removeSegmentFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.cfg.Logf("segments: remove stale %s: %v", path, err)
+		}
 	}
 }
+
+var removeSegmentFile = os.Remove
+var readSegmentDirectory = os.ReadDir
 
 // segWrite is how a segment is written: <segment>.tmp (the name sweep knows),
 // 0666 less the umask as os.Create, and no fsync, which the hot path never had.

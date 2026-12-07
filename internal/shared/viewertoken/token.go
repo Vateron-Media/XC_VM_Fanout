@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"log"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,8 @@ const (
 	sealTag   = 16
 	sealLabel = "xc_vm stream token v2|"
 )
+
+var newLegacyCipher = aes.NewCipher
 
 // NonceLen is the GCM nonce length a caller sizes a fresh nonce to before Seal.
 const NonceLen = sealNonce
@@ -206,11 +209,15 @@ func open(raw, key, context []byte) ([]byte, bool) {
 }
 
 func newGCM(key []byte) cipher.AEAD {
+	return newGCMWithTagSize(key, sealTag)
+}
+
+func newGCMWithTagSize(key []byte, tagSize int) cipher.AEAD {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		panic(err) // a 32-byte HMAC-SHA256: never
 	}
-	gcm, err := cipher.NewGCMWithTagSize(block, sealTag)
+	gcm, err := cipher.NewGCMWithTagSize(block, tagSize)
 	if err != nil {
 		panic(err)
 	}
@@ -234,7 +241,11 @@ func legacyKeyIV(key, context []byte) (k, iv []byte) {
 // version read, minted where secure_stream_tokens is off.
 func EncryptLegacy(plain, key, context []byte) string {
 	k, iv := legacyKeyIV(key, context)
-	block, _ := aes.NewCipher(k)
+	block, err := newLegacyCipher(k)
+	if err != nil {
+		log.Printf("viewertoken: create legacy encryption cipher: %v", err)
+		return ""
+	}
 	pad := aes.BlockSize - len(plain)%aes.BlockSize
 	buf := append(append([]byte{}, plain...), bytes.Repeat([]byte{byte(pad)}, pad)...)
 	cipher.NewCBCEncrypter(block, iv).CryptBlocks(buf, buf)
@@ -249,7 +260,11 @@ func decryptLegacy(raw, key, context []byte) ([]byte, bool) {
 		return nil, false
 	}
 	k, iv := legacyKeyIV(key, context)
-	block, _ := aes.NewCipher(k)
+	block, err := newLegacyCipher(k)
+	if err != nil {
+		log.Printf("viewertoken: create legacy decryption cipher: %v", err)
+		return nil, false
+	}
 	buf := make([]byte, len(raw))
 	cipher.NewCBCDecrypter(block, iv).CryptBlocks(buf, raw)
 	pad := int(buf[len(buf)-1])

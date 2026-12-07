@@ -25,6 +25,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -51,6 +52,18 @@ import (
 
 // version is stamped at build time via -ldflags "-X main.version=...".
 var version = "dev"
+
+// OS boundaries stay replaceable so failures can be exercised without filesystem races.
+var (
+	readBuildInfo      = debug.ReadBuildInfo
+	readMemoryInfo     = os.ReadFile
+	detectMemoryBudget = memoryBudget
+	statConfigFile     = os.Stat
+	listenUnixSocket   = net.Listen
+	chmodUnixSocket    = os.Chmod
+	mkdirSocketDir     = os.Mkdir
+	shutdownHTTP       = (*http.Server).Shutdown
+)
 
 // attribution is the notice required by LICENSE-ADDITIONAL-TERMS.md (§7(b)/(c)
 // of the AGPL): printed by -version and at the top of -h, and it must be
@@ -213,13 +226,17 @@ func Main(ver string) {
 	if idir == "" {
 		idir = filepath.Join(filepath.Dir(*sock), "ingest")
 	}
-	_ = os.MkdirAll(idir, 0o755)
+	if err := os.MkdirAll(idir, 0o755); err != nil {
+		log.Fatalf("create ingest directory %s: %v", idir, err)
+	}
 	mgr.SetIngestDir(idir)
 	fdir := *filesDir
 	if fdir == "" {
 		fdir = filepath.Join(filepath.Dir(*sock), "files")
 	}
-	_ = os.MkdirAll(fdir, 0o750)
+	if err := os.MkdirAll(fdir, 0o750); err != nil {
+		log.Fatalf("create manifest directory %s: %v", fdir, err)
+	}
 	mgr.SetFilesDir(fdir)
 	mgr.SetFileRoots(strings.Split(*fileRoots, ","))
 	mgr.SweepManifests(ctx.Done())
@@ -298,10 +315,14 @@ func Main(ver string) {
 					if err != nil {
 						log.Fatalf("open %s: %v", *in, err)
 					}
-					defer f.Close()
-					_ = ingest.Copy(f, cfg.ChunkBytes, st.Publish)
+					defer dlog.Close("ingest", *in, f)
+					if err := ingest.Copy(f, cfg.ChunkBytes, st.Publish); err != nil && !errors.Is(err, io.EOF) {
+						dlog.Errorf("ingest", "id=%s read path=%s: %v", *id, *in, err)
+					}
 				} else {
-					_ = ingest.Copy(r, cfg.ChunkBytes, st.Publish)
+					if err := ingest.Copy(r, cfg.ChunkBytes, st.Publish); err != nil && !errors.Is(err, io.EOF) {
+						dlog.Errorf("ingest", "id=%s read stdin: %v", *id, err)
+					}
 				}
 				log.Printf("ingest for id=%s finished", *id)
 			}()
@@ -316,7 +337,10 @@ func Main(ver string) {
 	frontStop()
 	if gwSrv != nil {
 		gwCtx, gwCancel := context.WithTimeout(context.Background(), shutdownGrace)
-		_ = gwSrv.Shutdown(gwCtx)
+		if err := shutdownHTTP(gwSrv, gwCtx); err != nil {
+			dlog.Errorf("shutdown", "gateway: %v", err)
+			dlog.Close("shutdown", "gateway", gwSrv)
+		}
 		gwCancel()
 	}
 	cleanupGw()
@@ -360,7 +384,10 @@ func shutdownDaemon(ctlSrv, clientSrv *http.Server, detach func(), grace time.Du
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), grace)
 		defer cancel()
-		_ = srv.Shutdown(ctx)
+		if err := shutdownHTTP(srv, ctx); err != nil {
+			dlog.Errorf("shutdown", "HTTP surface: %v", err)
+			dlog.Close("shutdown", "HTTP surface", srv)
+		}
 	}
 	shutdown(ctlSrv)
 	detach()
@@ -384,6 +411,7 @@ type configApplier interface {
 }
 
 func pollConfig(ctx context.Context, path string, every time.Duration, mgr configApplier, startup *config.Values, debugPinned bool) {
+	stat := statConfigFile
 	if every < time.Second {
 		every = time.Second
 	}
@@ -395,7 +423,7 @@ func pollConfig(ctx context.Context, path string, every time.Duration, mgr confi
 	if current != nil {
 		// Seed the gate from the file the daemon booted with, so the first tick
 		// is not a pointless re-apply of what is already in force.
-		if fi, err := os.Stat(path); err == nil {
+		if fi, err := stat(path); err == nil {
 			lastMod, lastSize = fi.ModTime(), fi.Size()
 		}
 	}
@@ -404,9 +432,10 @@ func pollConfig(ctx context.Context, path string, every time.Duration, mgr confi
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			fi, err := os.Stat(path)
+			fi, err := stat(path)
 			if err != nil {
 				if !os.IsNotExist(err) {
+					dlog.Errorf("config", "stat config path=%s: %v", path, err)
 					continue // unreadable (perms, etc.): keep current, retry next tick
 				}
 				// Deleted at runtime — recreate it so the self-healing contract
@@ -429,7 +458,7 @@ func pollConfig(ctx context.Context, path string, every time.Duration, mgr confi
 					applyDebugCats(v.DebugCats, debugPinned)
 					dlog.Logf("config", "recreated %s after deletion (defaults)", path)
 				}
-				if nfi, serr := os.Stat(path); serr == nil {
+				if nfi, serr := stat(path); serr == nil {
 					lastMod, lastSize = nfi.ModTime(), nfi.Size() // re-arm the gate on the recreated file
 				}
 				continue
@@ -504,14 +533,15 @@ func listenUnixMode(path string, mode os.FileMode, h http.Handler) (*http.Server
 	if socketAnswers(path) {
 		return nil, nil, fmt.Errorf("listen %s: another xc_fanout is already listening there; refusing to take its socket", path)
 	}
-	_ = os.Remove(path)
-	ln, err := net.Listen("unix", path)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, fmt.Errorf("remove stale socket %s: %w", path, err)
+	}
+	ln, err := listenUnixSocket("unix", path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("listen %s: %w", path, err)
 	}
-	if err := os.Chmod(path, mode); err != nil {
-		_ = ln.Close()
-		return nil, nil, fmt.Errorf("chmod %s: %w", path, err)
+	if err := chmodUnixSocket(path, mode); err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("chmod %s: %w", path, err), ln.Close())
 	}
 	owned := &ownedListener{Listener: ln}
 
@@ -537,7 +567,7 @@ func listenUnixMode(path string, mode os.FileMode, h http.Handler) (*http.Server
 	// only be our own socket.
 	return srv, func() {
 		if !owned.closed.Load() {
-			_ = os.Remove(path)
+			dlog.Remove("socket", path)
 		}
 	}, nil
 }
@@ -556,12 +586,12 @@ func restrictDaemonLog(f *os.File) error {
 
 // Set traversal permissions only on directories we create under the private umask.
 func makeSocketDir(dir string) error {
-	err := os.Mkdir(dir, 0o755)
+	err := mkdirSocketDir(dir, 0o755)
 	if errors.Is(err, os.ErrNotExist) {
 		if err := makeSocketDir(filepath.Dir(dir)); err != nil {
 			return err
 		}
-		err = os.Mkdir(dir, 0o755)
+		err = mkdirSocketDir(dir, 0o755)
 	}
 	if errors.Is(err, os.ErrExist) {
 		return nil
@@ -594,7 +624,7 @@ func socketAnswers(path string) bool {
 	if err != nil {
 		return false
 	}
-	_ = c.Close()
+	dlog.Close("socket", path, c)
 	return true
 }
 
@@ -606,7 +636,7 @@ func buildVersion() string {
 	if version != "dev" {
 		return version
 	}
-	bi, ok := debug.ReadBuildInfo()
+	bi, ok := readBuildInfo()
 	if !ok {
 		return version
 	}
@@ -666,7 +696,7 @@ func applyMemLimit(explicitMB int) {
 		}
 		return
 	}
-	budget, source, fraction := memoryBudget()
+	budget, source, fraction := detectMemoryBudget()
 	if budget <= 0 {
 		log.Printf("mem: could not detect a memory budget; no soft limit set")
 		return
@@ -823,7 +853,7 @@ func readCgroupV1Limit(path string, host int64) (int64, bool) {
 
 // physicalMemoryBytes reads MemTotal (kB) from /proc/meminfo, or 0.
 func physicalMemoryBytes() int64 {
-	b, err := os.ReadFile("/proc/meminfo")
+	b, err := readMemoryInfo("/proc/meminfo")
 	if err != nil {
 		return 0
 	}

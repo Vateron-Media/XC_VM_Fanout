@@ -84,24 +84,30 @@ func walk(b []byte, fn func(box) error) error {
 // find returns the first child box of the given type, or nil.
 func find(b []byte, typ string) []byte {
 	var out []byte
-	_ = walk(b, func(c box) error {
+	err := walk(b, func(c box) error {
 		if out == nil && c.typ == typ {
 			out = c.payload
 		}
 		return nil
 	})
+	if err != nil {
+		return nil
+	}
 	return out
 }
 
 // findAll returns every child box of the given type.
 func findAll(b []byte, typ string) [][]byte {
 	var out [][]byte
-	_ = walk(b, func(c box) error {
+	err := walk(b, func(c box) error {
 		if c.typ == typ {
 			out = append(out, c.payload)
 		}
 		return nil
 	})
+	if err != nil {
+		return nil
+	}
 	return out
 }
 

@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/media/source"
 )
 
@@ -57,6 +59,10 @@ type fetchBridge struct {
 	redirectedRoot string
 }
 
+var listenFetchBridge = net.Listen
+var fetchBridgeFetchTimeout = 30 * time.Second
+var newBridgeJar = cookiejar.New
+
 func startFetchBridge(ctx context.Context, src Source, raw string) (*fetchBridge, error) {
 	root, err := url.Parse(raw)
 	if err != nil {
@@ -66,7 +72,10 @@ func startFetchBridge(ctx context.Context, src Source, raw string) (*fetchBridge
 	if err != nil {
 		return nil, err
 	}
-	jar, _ := cookiejar.New(nil)
+	jar, err := newBridgeJar(nil)
+	if err != nil {
+		return nil, fmt.Errorf("create fetch bridge cookie jar stream=%s: %w", src.Label, err)
+	}
 	client.Jar = &fetchBridgeJar{jar: jar, keys: make(map[string]bool)}
 	ctx, cancel := context.WithCancel(ctx)
 	b := &fetchBridge{
@@ -74,7 +83,7 @@ func startFetchBridge(ctx context.Context, src Source, raw string) (*fetchBridge
 		origins: make(map[string]*url.URL), ids: make(map[string]string), work: make(chan struct{}, 8),
 	}
 	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
+	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
 		cancel()
 		return nil, err
 	}
@@ -84,7 +93,7 @@ func startFetchBridge(ctx context.Context, src Source, raw string) (*fetchBridge
 		cancel()
 		return nil, err
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := listenFetchBridge("tcp", "127.0.0.1:0")
 	if err != nil {
 		cancel()
 		return nil, err
@@ -94,7 +103,11 @@ func startFetchBridge(ctx context.Context, src Source, raw string) (*fetchBridge
 		Handler: b, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second,
 		MaxHeaderBytes: 64 << 10, BaseContext: func(net.Listener) context.Context { return ctx },
 	}
-	go func() { _ = b.server.Serve(ln) }()
+	go func() {
+		if err := b.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			dlog.Errorf("puller", "stream=%s serve fetch bridge: %v", src.Label, err)
+		}
+	}()
 	go func() { <-ctx.Done(); b.Close() }()
 	return b, nil
 }
@@ -102,7 +115,7 @@ func startFetchBridge(ctx context.Context, src Source, raw string) (*fetchBridge
 func (b *fetchBridge) Close() {
 	b.once.Do(func() {
 		b.cancel()
-		_ = b.server.Close()
+		dlog.Close("puller", "fetch bridge stream="+b.src.Label, b.server)
 		b.client.CloseIdleConnections()
 	})
 }
@@ -238,7 +251,7 @@ func (b *fetchBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "source fetch refused", http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
+	defer dlog.Close("puller", "upstream stream="+b.src.Label, resp.Body)
 	if resp.Request.URL.String() != remote.String() {
 		mapped, err := b.mapURL(resp.Request.URL)
 		if err != nil {
@@ -264,7 +277,7 @@ func (b *fetchBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := nativesrc.WrapIdleTimeout(resp.Body, 8*time.Second)
-	defer body.Close()
+	defer dlog.Close("puller", "source body stream="+b.src.Label, body)
 	reader := bufio.NewReader(body)
 	prefix, err := reader.Peek(512)
 	if err != nil && err != io.EOF {
@@ -275,23 +288,23 @@ func (b *fetchBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	manifest := isBridgeManifest(resp.Header.Get("Content-Type"), prefix) ||
 		strings.HasSuffix(resourcePath, ".mpd") || strings.HasSuffix(resourcePath, ".m3u8")
 	if manifest && resp.StatusCode == http.StatusPartialContent {
-		_ = body.Close()
+		dlog.Close("puller", "source body stream="+b.src.Label, body)
 		resp, err = b.fetch(r, &remote, true)
 		if err != nil {
 			http.Error(w, "source manifest refused", http.StatusBadGateway)
 			return
 		}
-		defer resp.Body.Close()
+		defer dlog.Close("puller", "upstream stream="+b.src.Label, resp.Body)
 		if resp.StatusCode != http.StatusOK || resp.Request.URL.String() != remote.String() {
 			http.Error(w, "source manifest range refused", http.StatusBadGateway)
 			return
 		}
 		body = nativesrc.WrapIdleTimeout(resp.Body, 8*time.Second)
-		defer body.Close()
+		defer dlog.Close("puller", "source body stream="+b.src.Label, body)
 		reader = bufio.NewReader(body)
 	}
 	if manifest || !root {
-		timer := time.AfterFunc(30*time.Second, func() { _ = body.Close() })
+		timer := time.AfterFunc(fetchBridgeFetchTimeout, func() { dlog.Close("puller", "timed-out source stream="+b.src.Label, body) })
 		defer timer.Stop()
 	}
 	if manifest {
@@ -308,7 +321,10 @@ func (b *fetchBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 		w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
 		w.WriteHeader(http.StatusOK)
-		_, _ = fetchBridgeWriter{w}.Write(rewritten)
+		if _, err := (fetchBridgeWriter{w}).Write(rewritten); err != nil {
+			dlog.WriteError("puller", "rewritten manifest stream="+b.src.Label, err)
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
 	if !root && resp.ContentLength > fetchBridgeSegmentLimit {
@@ -335,6 +351,7 @@ func (b *fetchBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
+		dlog.WriteError("puller", "fetch response stream="+b.src.Label, err)
 		panic(http.ErrAbortHandler)
 	}
 }
@@ -383,7 +400,9 @@ func copyBridgeHeaders(dst, src http.Header) {
 type fetchBridgeWriter struct{ http.ResponseWriter }
 
 func (w fetchBridgeWriter) Write(p []byte) (int, error) {
-	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(8 * time.Second))
+	if err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(8 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, fmt.Errorf("fetch bridge write deadline: %w", err)
+	}
 	return w.ResponseWriter.Write(p)
 }
 
@@ -426,7 +445,12 @@ func (j *fetchBridgeJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			delete(j.keys, key)
 		} else {
 			if !j.keys[key] && len(j.keys) >= fetchBridgeCookieLimit {
-				j.jar, _ = cookiejar.New(nil)
+				jar, err := newBridgeJar(nil)
+				if err != nil {
+					dlog.Errorf("puller", "reset fetch bridge cookie jar: %v", err)
+					return
+				}
+				j.jar = jar
 				clear(j.keys)
 			}
 			j.keys[key] = true

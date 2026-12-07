@@ -393,6 +393,7 @@ func nextBackoff(cur, ranFor time.Duration) time.Duration {
 // killProcessGroup ends a whole process group. A var so a test can watch what
 // the puller asks the kernel to do with a child, and when.
 var killProcessGroup = func(pgid int) error { return syscall.Kill(-pgid, syscall.SIGKILL) }
+var killPullerProcess = (*os.Process).Kill
 
 // ffmpegWaitDelay bounds how long cmd.Wait may spend after the child has been
 // told to go: long enough for an ffmpeg that is flushing on SIGKILL, short
@@ -529,7 +530,7 @@ func pullOnce(ctx context.Context, client *http.Client, src Source, chunkSize in
 			// forever. No error means no reconnect, so the channel was silently
 			// dead while the panel still saw a running stream with a live puller.
 			body := nativesrc.WrapIdleTimeout(resp.Body, nativesrc.DefaultSourceIdleTimeout)
-			defer body.Close()
+			defer dlog.Close("puller", "source stream="+src.Label, body)
 			dlog.Logf("puller", "id=%s connected direct mpegts: %s", src.Label, redact.URL(raw))
 			return ingest.Copy(body, chunkSize, publish)
 		}
@@ -727,7 +728,7 @@ func probe(ctx context.Context, c *http.Client, src Source, raw string) (*http.R
 		return nil, redactRequestError(err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
+		dlog.Close("puller", "upstream stream="+src.Label, resp.Body)
 		return nil, fmt.Errorf("%s: HTTP %d", redact.URL(raw), resp.StatusCode)
 	}
 	return resp, nil
@@ -811,7 +812,7 @@ func convert(ctx context.Context, src Source, raw string, resp *http.Response, c
 		// block, and the wrapper is a goroutine and a ticker that stop only on
 		// Close — one left watching a dead pipe for the whole of an ffmpeg
 		// session is the leak the stdout bound was already fixed for.
-		rc.Close()
+		dlog.Close("puller", "native source stream="+src.Label, rc)
 		// The native reader refuses a source for what it IS at two different
 		// moments. AdoptHTTP/Open refuses before a byte moves, and that refusal
 		// is handled below. The HLS puller refuses AFTER the pull has started —
@@ -853,7 +854,7 @@ func convert(ctx context.Context, src Source, raw string, resp *http.Response, c
 // closeBody discards a response the chosen path will not read.
 func closeBody(resp *http.Response) {
 	if resp != nil {
-		_ = resp.Body.Close()
+		dlog.Close("puller", "unused upstream response", resp.Body)
 	}
 }
 
@@ -875,6 +876,8 @@ func ffmpegHeaderBlock(src Source) string {
 	}
 	return b.String()
 }
+
+var ffmpegCommand = exec.CommandContext
 
 // runFfmpeg remuxes a non-mp2t source to MPEG-TS on stdout and feeds it in.
 // Mirrors the ffmpeg invocation in ProxyCommand.php. stall is how long the child
@@ -977,7 +980,7 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 	// stream: see the stall bound below.
 	cctx, ccancel := context.WithCancel(ctx)
 	defer ccancel()
-	cmd := exec.CommandContext(cctx, bin, args...)
+	cmd := ffmpegCommand(cctx, bin, args...)
 	if guarded {
 		// Inherited proxy bypass rules must not let the child evade the bridge.
 		for _, value := range os.Environ() {
@@ -1016,7 +1019,8 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 					killErr = os.ErrProcessDone
 					return
 				}
-				killErr = cmd.Process.Kill()
+				dlog.Errorf("puller", "stream=%s kill encoder process group pid=%d: %v", src.Label, cmd.Process.Pid, err)
+				killErr = killPullerProcess(cmd.Process)
 			}
 		})
 		return killErr
@@ -1050,7 +1054,7 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 	// AFTER cmd.Wait: closing the read end while the child is still writing
 	// would hand ffmpeg an EPIPE and turn a clean end into a fault.
 	stdoutBounded := nativesrc.WrapIdleTimeout(stdout, stall)
-	defer stdoutBounded.Close()
+	defer dlog.Close("puller", "encoder stdout stream="+src.Label, stdoutBounded)
 	copyErr := ingest.Copy(stdoutBounded, chunkSize, publish)
 	ccancel()
 	// End the group HERE rather than leaving it to os/exec. Cancel runs on
@@ -1061,7 +1065,9 @@ func runFfmpeg(ctx context.Context, src Source, raw string, stall time.Duration,
 	// Nothing but this function reaps the child, so asking before Wait is what
 	// makes the pid ours at the moment we ask; os/exec's own call afterwards is
 	// a no-op that returns the same answer.
-	_ = endGroup()
+	if err := endGroup(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		dlog.Errorf("puller", "stream=%s kill encoder group: %v", src.Label, err)
+	}
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
 		return copyErr // we cancelled it (stream stop/shutdown) — not a fault

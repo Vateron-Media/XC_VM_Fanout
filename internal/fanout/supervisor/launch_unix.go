@@ -18,6 +18,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // CommandLauncher builds the production no-shell launcher. The request's
@@ -122,13 +124,16 @@ func launchArgv(ctx context.Context, bin string, argv []string, stderrPath strin
 
 	var errFile *os.File
 	if stderrPath != "" {
-		f, err := os.OpenFile(stderrPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		f, err := openStreamLog(stderrPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err == nil {
 			if err = f.Chmod(0o600); err == nil {
 				errFile, cmd.Stderr = f, f
 			} else {
-				_ = f.Close()
+				dlog.Errorf("monitor", "chmod encoder stderr path=%s: %v", stderrPath, err)
+				dlog.Close("monitor", stderrPath, f)
 			}
+		} else {
+			dlog.Errorf("monitor", "open encoder stderr path=%s: %v", stderrPath, err)
 		}
 		// A stderr file we cannot open is not a reason to refuse to start the
 		// stream; it just means this run is not logged to it.
@@ -136,7 +141,7 @@ func launchArgv(ctx context.Context, bin string, argv []string, stderrPath strin
 
 	if err := cmd.Start(); err != nil {
 		if errFile != nil {
-			_ = errFile.Close()
+			return nil, errors.Join(err, errFile.Close())
 		}
 		return nil, err
 	}
@@ -248,13 +253,17 @@ func CommandDriverProber(drivers map[string]string) DriverProber {
 	}
 }
 
+var signalProcess = syscall.Kill
+var readProcessCmdline = os.ReadFile
+var killEncoderProcess = (*os.Process).Kill
+
 func runProbe(ctx context.Context, bin string, args []string) bool {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	c := exec.CommandContext(ctx, bin, args...)
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c.Cancel = func() error {
-		if err := syscall.Kill(-c.Process.Pid, syscall.SIGKILL); err != nil {
+		if err := signalProcess(-c.Process.Pid, syscall.SIGKILL); err != nil {
 			if errors.Is(err, syscall.ESRCH) {
 				return os.ErrProcessDone
 			}
@@ -291,7 +300,9 @@ func (p *execProcess) Wait() error {
 	p.once.Do(func() {
 		p.err = p.cmd.Wait()
 		if p.errFile != nil {
-			_ = p.errFile.Close()
+			if err := p.errFile.Close(); err != nil {
+				p.err = errors.Join(p.err, fmt.Errorf("close encoder stderr path=%s: %w", p.errFile.Name(), err))
+			}
 		}
 		close(p.done)
 	})
@@ -307,8 +318,13 @@ func (p *execProcess) Kill() {
 	}
 	pid := p.cmd.Process.Pid
 	// Negative pid = the whole process group we created in Setpgid.
-	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-		_ = p.cmd.Process.Kill()
+	if err := signalProcess(-pid, syscall.SIGKILL); err != nil {
+		if !errors.Is(err, syscall.ESRCH) {
+			dlog.Errorf("monitor", "kill encoder group pid=%d: %v", pid, err)
+		}
+		if err := killEncoderProcess(p.cmd.Process); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			dlog.Errorf("monitor", "kill encoder pid=%d: %v", pid, err)
+		}
 	}
 }
 
@@ -349,7 +365,7 @@ func findProcess(pid int) (string, bool) {
 	if err := syscall.Kill(pid, 0); err != nil {
 		return "", false
 	}
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+	b, err := readProcessCmdline("/proc/" + strconv.Itoa(pid) + "/cmdline")
 	if err != nil {
 		// Alive but unreadable (a different user, or no procfs). Report it alive
 		// with no command line, so an AdoptMatch can never spuriously match.
@@ -364,7 +380,12 @@ func killProcess(pid int) {
 	if pid <= 0 {
 		return
 	}
-	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+	if err := signalProcess(-pid, syscall.SIGKILL); err != nil {
+		if !errors.Is(err, syscall.ESRCH) {
+			dlog.Errorf("monitor", "kill adopted encoder group pid=%d: %v", pid, err)
+		}
+		if err := signalProcess(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			dlog.Errorf("monitor", "kill adopted encoder pid=%d: %v", pid, err)
+		}
 	}
 }

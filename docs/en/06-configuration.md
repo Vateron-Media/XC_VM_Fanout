@@ -402,8 +402,16 @@ the rest).
 
 ## Debug mode
 
-By default the daemon is nearly silent — it logs only startup, fatal errors, and
-source reconnects. When you need to see *what it is doing right now* and *where it
+Operational failures are logged even with debug disabled. Lines tagged
+`[error <category>]` identify the operation, stream ID or path when available,
+and the cause. Source credentials are masked. Expected EOF, an already closed
+connection and a missing file during idempotent cleanup are normal outcomes.
+Errors go to stderr; the standard XC_VM launcher appends them to
+`/home/xc_vm/bin/xc_fanout/xc_fanout.log`.
+Cluster agent errors go to stderr with the `cluster:` prefix; its standard
+launcher writes to `/home/xc_vm/bin/xc_agent/xc_agent.log`.
+
+When you need to see *what it is doing right now* and *where it
 is stuck*, turn on debug mode with `-debug` (or `XC_FANOUT_DEBUG=1`). Log
 timestamps switch to microsecond precision so the timing of a slow probe, a
 stalled viewer, or reconnect backoff is legible.

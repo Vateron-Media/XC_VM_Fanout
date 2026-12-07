@@ -23,6 +23,12 @@ const MaxRedirects = 3
 const defaultMaxProxyResponseHeaderBytes = 1 << 20
 const maxCachedProxyTransports = 64
 
+var proxyTLSClient = tls.Client
+var closeProxyBody = func(body io.ReadCloser) error { return body.Close() }
+var lookupSourceIPs = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
 type Transport struct {
 	Base         http.RoundTripper
 	BlockPrivate bool
@@ -78,7 +84,9 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 					if err == nil {
 						response.Request = r
 						if i+1 < len(ips) && (response.StatusCode == http.StatusBadGateway || response.StatusCode == http.StatusGatewayTimeout) {
-							response.Body.Close()
+							if err := closeProxyBody(response.Body); err != nil {
+								return nil, fmt.Errorf("close failed proxy response before retry: %w", err)
+							}
 							continue
 						}
 						return response, nil
@@ -224,20 +232,31 @@ func proxyTunnelDial(base *http.Transport, proxyURL *url.URL, target string) fun
 		if err != nil {
 			return nil, err
 		}
+		fail := func(cause error) (net.Conn, error) {
+			if closeErr := conn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				cause = errors.Join(cause, fmt.Errorf("close proxy connection: %w", closeErr))
+			}
+			return nil, cause
+		}
 		if proxyURL.Scheme == "https" {
-			tlsConn := tls.Client(conn, &tls.Config{ServerName: proxyURL.Hostname()})
+			tlsConn := proxyTLSClient(conn, &tls.Config{ServerName: proxyURL.Hostname()})
 			if base.TLSHandshakeTimeout > 0 {
-				_ = conn.SetDeadline(time.Now().Add(base.TLSHandshakeTimeout))
+				if err := conn.SetDeadline(time.Now().Add(base.TLSHandshakeTimeout)); err != nil {
+					return fail(fmt.Errorf("set proxy TLS handshake deadline: %w", err))
+				}
 			}
 			if err := tlsConn.HandshakeContext(ctx); err != nil {
-				conn.Close()
-				return nil, err
+				return fail(err)
 			}
 			conn = tlsConn
-			_ = conn.SetDeadline(time.Time{})
+			if err := conn.SetDeadline(time.Time{}); err != nil {
+				return fail(fmt.Errorf("clear proxy TLS handshake deadline: %w", err))
+			}
 		}
 		if base.ResponseHeaderTimeout > 0 {
-			_ = conn.SetDeadline(time.Now().Add(base.ResponseHeaderTimeout))
+			if err := conn.SetDeadline(time.Now().Add(base.ResponseHeaderTimeout)); err != nil {
+				return fail(fmt.Errorf("set proxy response deadline: %w", err))
+			}
 		}
 		req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: target}, Host: target, Header: make(http.Header)}
 		if proxyURL.User != nil {
@@ -246,8 +265,7 @@ func proxyTunnelDial(base *http.Transport, proxyURL *url.URL, target string) fun
 			req.Header.Set("Proxy-Authorization", "Basic "+token)
 		}
 		if err := req.Write(conn); err != nil {
-			conn.Close()
-			return nil, err
+			return fail(err)
 		}
 		limit := base.MaxResponseHeaderBytes
 		if limit <= 0 {
@@ -257,17 +275,17 @@ func proxyTunnelDial(base *http.Transport, proxyURL *url.URL, target string) fun
 		reader := bufio.NewReader(headers)
 		resp, err := http.ReadResponse(reader, req)
 		if err != nil {
-			conn.Close()
 			if headers.N == 0 {
-				return nil, fmt.Errorf("proxy CONNECT response headers exceed %d bytes", limit)
+				return fail(fmt.Errorf("proxy CONNECT response headers exceed %d bytes", limit))
 			}
-			return nil, err
+			return fail(err)
 		}
 		if resp.StatusCode != http.StatusOK {
-			conn.Close()
-			return nil, fmt.Errorf("proxy CONNECT: %s", resp.Status)
+			return fail(fmt.Errorf("proxy CONNECT: %s", resp.Status))
 		}
-		_ = conn.SetDeadline(time.Time{})
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			return fail(fmt.Errorf("clear proxy CONNECT deadline: %w", err))
+		}
 		// Keep any tunnel bytes read with the headers, then lift the header limit.
 		buffered := io.LimitReader(reader, int64(reader.Buffered()))
 		return &bufferedConn{Conn: conn, reader: bufio.NewReader(io.MultiReader(buffered, conn))}, nil
@@ -338,7 +356,7 @@ func validateURL(u *url.URL) error {
 }
 
 func publicIPs(ctx context.Context, host string) ([]net.IP, error) {
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	addrs, err := lookupSourceIPs(ctx, host)
 	if err != nil {
 		return nil, fmt.Errorf("resolve source host: %w", err)
 	}

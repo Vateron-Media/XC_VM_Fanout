@@ -7,15 +7,18 @@ package puller
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	nativesrc "github.com/Vateron-Media/XC_VM_Fanout/internal/media/source"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/testkit/tsfixture"
 )
 
@@ -25,14 +28,16 @@ import (
 // says TS), so it takes the source and only notices when it reads the first
 // segment body: the refusal is raised INSIDE the puller goroutine, after the
 // pull has started, and arrives at the caller out of ingest.Copy.
-func packedAudioFromTSNames(t *testing.T) *httptest.Server {
+func packedAudioFromTSNames(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	// Long enough that nativesrc reads it as a statement about the format
 	// rather than as a truncated fetch (under one 188-byte packet stays an
 	// ordinary transport failure).
 	seg := append([]byte("ID3\x04\x00\x00\x00\x00\x00\x00"), bytes.Repeat([]byte{0xff, 0xf1, 0x4c, 0x80}, 128)...)
+	segmentRequests := &atomic.Int32{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, ".ts") {
+			segmentRequests.Add(1)
 			w.Header().Set("Content-Type", "video/mp2t")
 			_, _ = w.Write(seg)
 			return
@@ -43,7 +48,7 @@ func packedAudioFromTSNames(t *testing.T) *httptest.Server {
 		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\ns0.ts\n"))
 	}))
 	t.Cleanup(srv.Close)
-	return srv
+	return srv, segmentRequests
 }
 
 // TestNativeFormatRefusalMidPullFallsBackToFfmpeg: a format refusal the native
@@ -58,7 +63,7 @@ func packedAudioFromTSNames(t *testing.T) *httptest.Server {
 // format-refused, so the stream looped connect → refuse → back off forever with
 // zero bytes published while the panel showed it running.
 func TestNativeFormatRefusalMidPullFallsBackToFfmpeg(t *testing.T) {
-	srv := packedAudioFromTSNames(t)
+	srv, segmentRequests := packedAudioFromTSNames(t)
 	bin, marker := deliveringFfmpeg(t)
 
 	var mu sync.Mutex
@@ -81,7 +86,7 @@ func TestNativeFormatRefusalMidPullFallsBackToFfmpeg(t *testing.T) {
 	mu.Unlock()
 
 	if !ran(marker) {
-		t.Fatalf("a source the native reader refused mid-pull never reached ffmpeg: routes=%v err=%v", got, err)
+		t.Fatalf("a source the native reader refused mid-pull never reached ffmpeg: routes=%v segments=%d err=%v", got, segmentRequests.Load(), err)
 	}
 	if len(got) == 0 || got[len(got)-1] != PathFfmpegBack {
 		t.Fatalf("route settled on %v, want the last one to be %q: nothing tells the panel the source was format-refused (err=%v)",
@@ -116,7 +121,7 @@ func deliveringFfmpeg(t *testing.T) (bin, marker string) {
 // TestNativeFormatRefusalMidPullIsNotFallenBackOnWhenPinnedNative: backend=native
 // means no ffmpeg, and a refusal raised mid-pull is still a refusal.
 func TestNativeFormatRefusalMidPullIsNotFallenBackOnWhenPinnedNative(t *testing.T) {
-	srv := packedAudioFromTSNames(t)
+	srv, segmentRequests := packedAudioFromTSNames(t)
 	bin, marker := markerFfmpeg(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -131,7 +136,7 @@ func TestNativeFormatRefusalMidPullIsNotFallenBackOnWhenPinnedNative(t *testing.
 	if ran(marker) {
 		t.Error("backend=native fell back to ffmpeg on a mid-pull refusal")
 	}
-	if err == nil {
-		t.Fatal("backend=native silently succeeded on a source the native reader refuses mid-pull")
+	if !errors.Is(err, nativesrc.ErrHLSNotTS) {
+		t.Fatalf("native-only pull returned %v after %d segment fetches, want the non-TS format refusal", err, segmentRequests.Load())
 	}
 }

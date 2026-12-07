@@ -105,7 +105,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serve(w, r)
 	case "/stats":
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"counts": s.Stats(), "judge_us_le": s.latency(), "shadow": s.book.State()})
+		writeStats(w, map[string]any{"counts": s.Stats(), "judge_us_le": s.latency(), "shadow": s.book.State()})
 	default:
 		http.NotFound(w, r)
 	}
@@ -390,7 +390,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		policyHeaders(w, p)
 		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
 		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(notFoundPage))
+		writeResponse(w, "not-found response", []byte(notFoundPage))
 		return
 	}
 	policyHeaders(w, p)
@@ -401,9 +401,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if j.kind == "key" {
 		// key.php echoes the file as it is, nothing when it is missing.
-		key, _ := os.ReadFile(filepath.Join(p.Paths.Streams, strconv.Itoa(v.Stream)+"_.key"))
+		keyPath := filepath.Join(p.Paths.Streams, strconv.Itoa(v.Stream)+"_.key")
+		key, err := os.ReadFile(keyPath)
+		if err != nil {
+			dlog.Errorf("gateway", "read HLS key stream=%d path=%s: %v", v.Stream, keyPath, err)
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = w.Write(key)
+		writeResponse(w, fmt.Sprintf("HLS key stream=%d", v.Stream), key)
 		return
 	}
 	// segment.php's X-Accel-Redirect to /xc_fanout_hls/<id>_<seq>, without the hop:
@@ -501,7 +507,7 @@ func (s *Server) serveThumb(w http.ResponseWriter, r *http.Request, p *Policy, v
 	}
 	h.Set("Age", strconv.FormatInt(age, 10))
 	h.Set("Content-Type", "image/jpg")
-	_, _ = w.Write(body)
+	writeResponse(w, fmt.Sprintf("media stream=%d", v.Stream), body)
 	return ""
 }
 
@@ -537,7 +543,7 @@ func (s *Server) serveSubtitle(w http.ResponseWriter, r *http.Request, p *Policy
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	h.Set("Content-Length", strconv.Itoa(len(body)))
-	_, _ = w.Write(body)
+	writeResponse(w, fmt.Sprintf("media stream=%d", v.Stream), body)
 	return ""
 }
 
@@ -588,8 +594,11 @@ func (s *Server) serveLive(w http.ResponseWriter, r *http.Request, p *Policy, re
 		}
 	}
 	if ref.Limit {
-		if err := spoolAppend(p.Paths.Spool, "p0", "conn.limit", connLimit(ref, ip), now); err != nil && !p.ServeOnly { // serve-only: best-effort
-			return "spool"
+		if err := spoolAppend(p.Paths.Spool, "p0", "conn.limit", connLimit(ref, ip), now); err != nil {
+			dlog.Errorf("gateway", "spool conn.limit stream=%d: %v", ref.Stream, err)
+			if !p.ServeOnly {
+				return "spool"
+			}
 		}
 	}
 	if ref.Warmup {
@@ -623,16 +632,14 @@ func (s *Server) serveLive(w http.ResponseWriter, r *http.Request, p *Policy, re
 	if !ref.TS {
 		var err error
 		if body, err = Tokenize(p, ref, ip, now); err != nil {
+			dlog.Errorf("gateway", "tokenize playlist stream=%d: %v", ref.Stream, err)
 			return "tokenize"
 		}
 	}
 	if !ref.TS {
 		// A TS viewer has no marker: live.php's hand-off to fanout leaves none.
 		marker := filepath.Join(p.Paths.Cons, ref.UUID)
-		if f, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-			f.Close()
-			_ = os.Chtimes(marker, now, now)
-		}
+		touchMarker(marker, ref.Stream, now)
 	}
 	h := w.Header()
 	h.Set("Access-Control-Allow-Origin", "*")
@@ -666,7 +673,7 @@ func (s *Server) serveLive(w http.ResponseWriter, r *http.Request, p *Policy, re
 	// The daemon's playlist with base64url tokens: the address (nginx's
 	// $remote_addr, not the client's header) is only ever sealed inside them.
 	// nosemgrep: go.net.xss.no-direct-write-to-responsewriter-taint.no-direct-write-to-responsewriter-taint
-	_, _ = w.Write([]byte(body))
+	writeResponse(w, fmt.Sprintf("playlist stream=%d", ref.Stream), []byte(body))
 	return ""
 }
 
@@ -705,6 +712,7 @@ func (s *Server) serveTimeshift(w http.ResponseWriter, r *http.Request, p *Polic
 	if m3u8 {
 		body, err := timeshiftPlaylist(p, ref, r.Header.Get("X-XC-Client-IP"))
 		if err != nil {
+			dlog.Errorf("gateway", "tokenize timeshift stream=%d: %v", ref.Stream, err)
 			return "mint"
 		}
 		h := w.Header()
@@ -714,7 +722,7 @@ func (s *Server) serveTimeshift(w http.ResponseWriter, r *http.Request, p *Polic
 		// base64url) blob minted by mintOwn, so no request data reaches the body
 		// as text, and it is served as application/x-mpegurl, not HTML (as serveLive's).
 		// nosemgrep: go.net.xss.no-direct-write-to-responsewriter-taint.no-direct-write-to-responsewriter-taint
-		_, _ = w.Write([]byte(body))
+		writeResponse(w, fmt.Sprintf("playlist stream=%d", ref.Stream), []byte(body))
 		return ""
 	}
 	if !s.node.HandOverFile(w, r, strconv.Itoa(ref.Stream), ref.UUID, ref.Parts, ref.ContentType, ref.LimitPerc, ref.Rate, ref.Range) {
@@ -763,16 +771,16 @@ func (s *Server) serveFileConn(w http.ResponseWriter, r *http.Request, p *Policy
 		}
 	}
 	if ref.Limit {
-		if err := spoolAppend(p.Paths.Spool, "p0", "conn.limit", connLimit(ref, ip), now); err != nil && !p.ServeOnly { // serve-only: best-effort
-			return "spool"
+		if err := spoolAppend(p.Paths.Spool, "p0", "conn.limit", connLimit(ref, ip), now); err != nil {
+			dlog.Errorf("gateway", "spool conn.limit stream=%d: %v", ref.Stream, err)
+			if !p.ServeOnly {
+				return "spool"
+			}
 		}
 	}
 	// The viewer's marker (CONS_TMP_PATH/<uuid>).
 	marker := filepath.Join(p.Paths.Cons, ref.UUID)
-	if f, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-		f.Close()
-		_ = os.Chtimes(marker, now, now)
-	}
+	touchMarker(marker, ref.Stream, now)
 	// sendStreamHeaders, as thumb/subtitle send them (protection gates both
 	// headers), plus X-Accel-Buffering with use_buffer off.
 	h := w.Header()
@@ -902,18 +910,41 @@ func setUniqueCookie(h http.Header, p *Policy, xcHost string) {
 			domain = "." + host
 		}
 	}
-	h.Add("Set-Cookie", p.Headers.UniqueName+"="+randAlnum(11)+"; Domain="+domain+
+	value := randAlnum(11)
+	if value == "" {
+		return
+	}
+	h.Add("Set-Cookie", p.Headers.UniqueName+"="+value+"; Domain="+domain+
 		"; Expires="+time.Now().UTC().AddDate(0, 6, 0).Format(time.RFC1123Z)+
 		"; Path=/; Secure; HttpOnly; SameSite=none")
 }
 
 const alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
+var cookieRandom = rand.Read
+
+var touchMarkerTime = os.Chtimes
+
+func touchMarker(path string, stream int, now time.Time) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		dlog.Errorf("gateway", "create viewer marker stream=%d path=%s: %v", stream, path, err)
+		return
+	}
+	dlog.Close("gateway", path, f)
+	if err := touchMarkerTime(path, now, now); err != nil {
+		dlog.Errorf("gateway", "touch viewer marker stream=%d path=%s: %v", stream, path, err)
+	}
+}
+
 // randAlnum is n random [A-Za-z0-9] characters (modulo bias is irrelevant for a
 // write-only cookie value).
 func randAlnum(n int) string {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
+	if _, err := cookieRandom(b); err != nil {
+		dlog.Errorf("gateway", "generate response cookie: %v", err)
+		return ""
+	}
 	for i := range b {
 		b[i] = alnum[int(b[i])%len(alnum)]
 	}
@@ -927,7 +958,7 @@ func (s *Server) serveOffAir(w http.ResponseWriter, r *http.Request, path string
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer dlog.Close("files", path, f)
 	fi, err := f.Stat()
 	if err != nil || fi.IsDir() {
 		return false

@@ -13,12 +13,16 @@ import (
 	"time"
 
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/defaults"
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 )
 
 // soReusePort is SO_REUSEPORT on Linux (the node's only platform); the stdlib
 // syscall package does not export it. Value 15 is stable across the arches
 // xc_node ships on (amd64, arm64).
 const soReusePort = 0x0F
+
+var listenFront = (*net.ListenConfig).Listen
+var shutdownFront = (*http.Server).Shutdown
 
 // ListenSpec is one public port the front listens on. TLS true means HTTPS,
 // terminated with the reloading certbot certificate; false is plain HTTP.
@@ -89,7 +93,9 @@ func (m *Manager) Reconcile(desired []ListenSpec) error {
 	var removed []*listenerEntry
 	for port, e := range m.entries {
 		if w, ok := want[port]; !ok || w != e.spec {
-			_ = e.ln.Close()
+			if err := e.ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, fmt.Errorf("close listener port %d: %w", port, err))
+			}
 			removed = append(removed, e)
 			delete(m.entries, port)
 		}
@@ -115,7 +121,7 @@ func (m *Manager) Reconcile(desired []ListenSpec) error {
 // start binds one spec and serves it; the caller holds m.mu.
 func (m *Manager) start(s ListenSpec) error {
 	lc := net.ListenConfig{Control: reusePort}
-	ln, err := lc.Listen(context.Background(), "tcp", fmt.Sprintf(":%d", s.Port))
+	ln, err := listenFront(&lc, context.Background(), "tcp", fmt.Sprintf(":%d", s.Port))
 	if err != nil {
 		return err
 	}
@@ -124,7 +130,11 @@ func (m *Manager) start(s ListenSpec) error {
 	}
 	srv := &http.Server{Handler: m.handler, ReadHeaderTimeout: defaults.HTTPReadHeaderTimeout}
 	m.entries[s.Port] = &listenerEntry{spec: s, srv: srv, ln: ln}
-	go srv.Serve(ln) //nolint:errcheck // Serve returns ErrServerClosed on Shutdown
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			dlog.Errorf("front", "serve port=%d: %v", s.Port, err)
+		}
+	}()
 	return nil
 }
 
@@ -135,7 +145,10 @@ func (m *Manager) drainInBackground(e *listenerEntry) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), m.drain)
 		defer cancel()
-		_ = e.srv.Shutdown(ctx)
+		if err := shutdownFront(e.srv, ctx); err != nil {
+			dlog.Errorf("front", "drain port=%d: %v", e.spec.Port, err)
+			dlog.Close("front", fmt.Sprintf("port=%d", e.spec.Port), e.srv)
+		}
 	}()
 }
 
@@ -168,7 +181,11 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		wg.Add(1)
 		go func(e *listenerEntry) {
 			defer wg.Done()
-			errCh <- e.srv.Shutdown(ctx)
+			err := shutdownFront(e.srv, ctx)
+			if err != nil {
+				err = errors.Join(err, e.srv.Close())
+			}
+			errCh <- err
 		}(e)
 	}
 	wg.Wait()

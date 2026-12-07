@@ -36,6 +36,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/fanout/dlog"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/media/ts/mux"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/media/ts/pes"
 )
@@ -369,11 +370,19 @@ func (m *Merger) Close() error {
 func (m *Merger) stop() {
 	m.once.Do(func() {
 		close(m.done)
-		m.video.r.Close()
-		for _, a := range m.audio {
-			a.r.Close()
+		dlog.Close("tsmerge", "video input", m.video.r)
+		for i, a := range m.audio {
+			dlog.Close("tsmerge", fmt.Sprintf("audio input %d", i), a.r)
 		}
 	})
+}
+
+var closeMergePipe = (*io.PipeWriter).CloseWithError
+
+func (m *Merger) closeOutput(cause error) {
+	if err := closeMergePipe(m.pw, cause); err != nil {
+		dlog.Errorf("tsmerge", "close output pipe: %v", err)
+	}
 }
 
 // IdleBound is the longest healthy silence of the inputs, for a consumer that
@@ -415,7 +424,7 @@ func (m *Merger) wait(i int, until time.Time) (u unit, ok, ended bool) {
 func (m *Merger) run() {
 	defer func() {
 		if recover() != nil {
-			m.pw.CloseWithError(errors.New("tsmerge: merge parser panic"))
+			m.closeOutput(errors.New("tsmerge: merge parser panic"))
 			m.stop()
 		}
 	}()
@@ -429,7 +438,7 @@ func (m *Merger) run() {
 		if err == nil {
 			err = io.EOF
 		}
-		m.pw.CloseWithError(err)
+		m.closeOutput(err)
 		m.stop()
 	}
 	// take fills heads[i]; false when the programme has to end.
