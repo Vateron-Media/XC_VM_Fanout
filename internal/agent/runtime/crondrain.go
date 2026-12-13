@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -445,10 +448,77 @@ var errPanelSpool = func(a *Agent, rows []map[string]any) error {
 	return spoolP1(a.SpoolDir, logEvents("panel_error", panelErrorCols, rows))
 }
 
-// drainErrors ports cron:errors: stream .errors files under STREAMS_PATH (→
-// log.stream_error, gated by stream_logs_save; the files are unlinked
-// regardless) and error_log.log (→ log.panel_error, deduped; unlinked only on a
-// successful spool), under the ErrorsCronJob lock.
+type streamErrorLog struct {
+	path     string
+	streamID int
+	original os.FileInfo
+	bytes    int64
+}
+
+func (log *streamErrorLog) read() (data []byte, err error) {
+	f, err := os.OpenFile(log.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = joinIOErrors(err, closeRuntimeResource(f, "close stream error log")) }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return nil, err
+	}
+	data, err = io.ReadAll(f)
+	log.original, log.bytes = info, int64(len(data))
+	return data, err
+}
+
+func (log streamErrorLog) consume() (err error) {
+	b, _ := os.ReadFile(filepath.Join(filepath.Dir(log.path), strconv.Itoa(log.streamID)+"_.pid"))
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	alive := false
+	if pid > 0 {
+		state, _, ok := procStat(pid)
+		alive = state != 'Z' && (ok || procAlive(pid))
+	}
+
+	f, err := os.OpenFile(log.path, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if os.IsNotExist(err) || errors.Is(err, syscall.ELOOP) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { err = joinIOErrors(err, closeRuntimeResource(f, "close stream error log")) }()
+	return log.consumeFile(f, alive)
+}
+
+func (log streamErrorLog) consumeFile(f *os.File, alive bool) error {
+	var kept int64
+	for {
+		offset := log.bytes + kept
+		current, err := f.Stat()
+		if err != nil || !os.SameFile(log.original, current) || current.Sys().(*syscall.Stat_t).Nlink != 1 || current.Size() < offset {
+			return err
+		}
+		if !alive && current.Size() == log.bytes {
+			return removeRuntimeFile(log.path)
+		}
+		if log.bytes == 0 {
+			return nil
+		}
+		if current.Size() == offset {
+			return f.Truncate(kept)
+		}
+		// stderr stays open with O_APPEND. Keep anything written during delivery.
+		tail := io.NewSectionReader(f, offset, current.Size()-offset)
+		n, err := io.CopyN(f, tail, tail.Size())
+		if err != nil {
+			return err
+		}
+		kept += n
+	}
+}
+
+// drainErrors ports cron:errors under the ErrorsCronJob lock. Consume stream
+// logs after spooling (or when filtered out), then drain the deduped panel log.
 func (a *Agent) drainErrors() error {
 	rel, ok := acquireCronLock(cronLockPath(a.cronsDir(), `XcVm\Cli\CronJobs\ErrorsCronJob`))
 	if !ok {
@@ -458,7 +528,7 @@ func (a *Agent) drainErrors() error {
 	save := !phpEmpty(a.replicaSettings()["stream_logs_save"])
 
 	var serows []map[string]any
-	var streamFiles []string
+	var streamFiles []streamErrorLog
 	if dir := a.node.streams; dir != "" {
 		ents, readErr := os.ReadDir(dir)
 		if readErr != nil && !os.IsNotExist(readErr) {
@@ -473,14 +543,15 @@ func (a *Agent) drainErrors() error {
 				continue
 			}
 			full := filepath.Join(dir, e.Name())
-			b, readErr := os.ReadFile(full)
-			if readErr != nil {
-				if os.IsNotExist(readErr) {
-					continue
-				}
+			file := streamErrorLog{path: full, streamID: sid}
+			b, readErr := file.read()
+			if readErr != nil && !os.IsNotExist(readErr) && !errors.Is(readErr, syscall.ELOOP) {
 				return runtimeError("read stream error log "+full, readErr)
 			}
-			streamFiles = append(streamFiles, full)
+			if readErr != nil || file.original == nil {
+				continue
+			}
+			streamFiles = append(streamFiles, file)
 			for _, ln := range splitErrLines(string(b)) {
 				ln = strings.TrimSpace(ln)
 				if ln == "" || errIgnored(ln) {
@@ -498,9 +569,9 @@ func (a *Agent) drainErrors() error {
 		}
 	}
 
-	for _, full := range streamFiles {
-		if err := removeRuntimeFile(full); err != nil {
-			return err
+	for _, file := range streamFiles {
+		if err := file.consume(); err != nil {
+			return runtimeError("consume stream error log "+file.path, err)
 		}
 	}
 	logFile := filepath.Join(a.logsTmpDir(), "error_log.log")

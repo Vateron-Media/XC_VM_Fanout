@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -214,6 +215,95 @@ func TestDrainErrorsStream(t *testing.T) {
 	}
 	if u, r := run(0); !u || r != 0 {
 		t.Fatalf("save off: unlinked=%v rows=%d (want true,0 — file consumed, nothing spooled)", u, r)
+	}
+}
+
+func TestDrainErrorsLiveWriter(t *testing.T) {
+	a := newDrainAgent(t)
+	a.node.streams = t.TempDir()
+	path := filepath.Join(a.node.streams, "7.errors")
+	pid := filepath.Join(a.node.streams, "7_.pid")
+	ioWrite(t, pid, strconv.Itoa(os.Getpid()))
+	w, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := a.drainErrors(); err != nil || !fileExists(path) {
+		t.Fatalf("idle writer lost its log: %v", err)
+	}
+	for _, save := range []int{1, 0, 1} {
+		floodSettings(t, a.ReplicaDir, map[string]any{"stream_logs_save": save})
+		if _, err := w.WriteString("decoder failed\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.drainErrors(); err != nil {
+			t.Fatal(err)
+		}
+		open, _ := w.Stat()
+		if visible, err := os.Stat(path); err != nil || !os.SameFile(open, visible) || visible.Size() != 0 {
+			t.Fatalf("live log lost or not emptied: %v %v", visible, err)
+		}
+	}
+	var rows int
+	for _, ev := range readP1Events(t, a.SpoolDir) {
+		rows += len(eventRows(ev))
+	}
+	if rows != 2 {
+		t.Fatalf("got %d rows, want both enabled passes", rows)
+	}
+	ioWrite(t, pid, "2147483647")
+	if err := a.drainErrors(); err != nil || fileExists(path) {
+		t.Fatalf("stale PID kept the log: %v", err)
+	}
+}
+
+func TestDrainErrorsDuringDelivery(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "7.errors")
+	ioWrite(t, path, "sent\n")
+	log := streamErrorLog{path: path, streamID: 7}
+	if data, err := log.read(); err != nil || string(data) != "sent\n" {
+		t.Fatal(string(data), err)
+	}
+	tail := strings.Repeat("new line\n", 5000)
+	ioWrite(t, path, "sent\n"+tail)
+	ro, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if log.consumeFile(ro, true) == nil {
+		t.Fatal("failed tail copy reported success")
+	}
+	if err := log.consume(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != tail {
+		t.Fatal("lost lines appended in flight", err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.consume(); err != nil {
+		t.Fatal("vanished file", err)
+	}
+	ioWrite(t, path, "replacement")
+	if err := log.consume(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "replacement" {
+		t.Fatal("changed the replacement file", err)
+	}
+	if err := (streamErrorLog{path: dir}).consume(); err == nil {
+		t.Fatal("ignored failure to open log for writing")
+	}
+	if err := os.Link(path, path+".link"); err != nil {
+		t.Fatal(err)
+	}
+	linked := streamErrorLog{path: path}
+	if data, err := linked.read(); data != nil || err != nil {
+		t.Fatal("read a hard link", err)
 	}
 }
 
