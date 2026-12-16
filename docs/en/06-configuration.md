@@ -413,6 +413,12 @@ Errors go to stderr; the standard XC_VM launcher appends them to
 Cluster agent errors go to stderr with the `cluster:` prefix; its standard
 launcher writes to `/home/xc_vm/bin/xc_agent/xc_agent.log`.
 
+A missing usable gateway policy is logged once per outage, with its file path.
+Loading a fresh valid policy emits `policy restored`; a later outage is logged again.
+On MAIN/PHP nodes, check `cron:cache` and access to
+`/home/xc_vm/tmp/gateway/policy.json`; on serve-only nodes, check the agent.
+Requests go to PHP until the policy recovers; serve-only nodes have no PHP fallback.
+
 When you need to see *what it is doing right now* and *where it
 is stuck*, turn on debug mode with `-debug` (or `XC_FANOUT_DEBUG=1`). Log
 timestamps switch to microsecond precision so the timing of a slow probe, a

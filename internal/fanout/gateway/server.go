@@ -39,7 +39,7 @@ import (
 //     judgement, not the bytes served after it: what the gateway adds).
 type Server struct {
 	policy      *PolicyFile
-	noPolicyLog atomic.Int64 // unix time of the last no-policy warning
+	noPolicyLog atomic.Bool // outage already reported; reset when a valid policy returns
 	segments    http.Handler
 	node        Node
 	now         func() time.Time
@@ -298,16 +298,12 @@ func serves(mode, kind string) bool {
 	return false
 }
 
-// warnNoPolicy logs, at most once a minute, that requests arrive with no
-// policy. ServeOnly lives in the policy, so a missing one cannot be told from
-// a non-serve-only node here; on a serve-only node the hand-over to PHP is a
-// 502 (no PHP behind it), so name the cause instead of leaving a bare 502.
-func (s *Server) warnNoPolicy(now time.Time) {
-	t := now.Unix()
-	if last := s.noPolicyLog.Load(); t-last < 60 || !s.noPolicyLog.CompareAndSwap(last, t) {
+// warnNoPolicy reports an outage once, until a valid policy returns.
+func (s *Server) warnNoPolicy() {
+	if s.noPolicyLog.Swap(true) {
 		return
 	}
-	log.Printf("gateway: no policy loaded (policy.json missing or stale): requests go to PHP; on a serve-only node that is a 502 - replica/agent not yet applied?")
+	log.Printf("gateway: no policy loaded from %q (missing, unreadable, invalid or stale): requests go to PHP; check cron:cache on MAIN/PHP nodes or the agent on serve-only nodes", s.policy.path)
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
@@ -316,11 +312,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	var took time.Duration // the decision's time, not the serving's: what the gateway adds
 	defer func() { s.count(j.kind+" "+string(j.verdict.Action)+" "+j.verdict.Reason, took) }()
 	kind, _ := ParseURI(r.Header.Get("X-XC-Original-URI"))
-	if cur := s.policy.Get(now); cur == nil || !serves(cur.Mode, kind) {
+	cur := s.policy.Get(now)
+	if cur != nil && s.noPolicyLog.Swap(false) {
+		log.Printf("gateway: policy restored from %q", s.policy.path)
+	}
+	if cur == nil || !serves(cur.Mode, kind) {
 		// No policy, or the node's mode moved off serving this and nginx has
 		// not been reloaded yet: nothing judged (nor touched), PHP answers.
 		if cur == nil {
-			s.warnNoPolicy(now)
+			s.warnNoPolicy()
 		}
 		j = judged{kind: kind, verdict: verdict(PHP, "mode")}
 	} else {
