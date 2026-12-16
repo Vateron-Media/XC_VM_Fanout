@@ -346,8 +346,14 @@ func (r *Registry) Counts(streamIDs []string) map[string]int {
 		if fmt.Sprint(c["hls_end"]) != "0" {
 			continue
 		}
-		if n, ok := out[fmt.Sprint(c["stream_id"])]; ok {
-			out[fmt.Sprint(c["stream_id"])] = n + 1
+		// JSON numbers decode as float64, which fmt prints as 1e+06 for stream 1000000.
+		id := c["stream_id"]
+		if f, ok := id.(float64); ok && f == float64(int64(f)) {
+			id = int64(f)
+		}
+		key := fmt.Sprint(id)
+		if n, ok := out[key]; ok {
+			out[key] = n + 1
 		}
 	}
 	return out
